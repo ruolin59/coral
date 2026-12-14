@@ -87,14 +87,19 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
   }
 
   /**
-   * Returns the number of distinct partition-source columns at the end of this table's row, if Coral can prove that
-   * count for the scan. For example, row {@code (id, title, datepartition)} partitioned by {@code datepartition} has
-   * suffix width 1; a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
+   * Returns the number of distinct partition-source columns at the end of the planned scan's row. Coral reads the
+   * schema and partition spec from the same Iceberg metadata snapshot. It returns empty when metadata is missing, the
+   * table schema differs from the scan, a partition source is nested or uses a void transform, or the table is not an
+   * exact {@link IcebergTable} wrapping an exact {@link org.apache.iceberg.BaseTable}. An empty result means Coral cannot
+   * safely determine the suffix width. Metadata-read failures are propagated.
    *
-   * <p>The table schema and partition spec must come from the same Iceberg metadata snapshot, and its schema must match
-   * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link org.apache.iceberg.BaseTable}
-   * qualifies, with every source a top-level column in the exact trailing suffix. Other wrappers, missing metadata, a
-   * row mismatch, void or nested sources, and non-suffix layouts return empty. Metadata-read failures propagate.
+   * <p>For example, for a scan of {@code (id, title, datepartition)}:
+   * <ul>
+   *   <li>Partitioned by {@code datepartition}: returns 1.</li>
+   *   <li>Unpartitioned: returns 0.</li>
+   *   <li>Partitioned by {@code title}: returns empty because {@code title} is not at the end.</li>
+   *   <li>The table schema differs from the scan: returns empty.</li>
+   * </ul>
    *
    * @param scanRowType the row of the scan being published
    * @param typeFactory the factory that builds the comparison row
