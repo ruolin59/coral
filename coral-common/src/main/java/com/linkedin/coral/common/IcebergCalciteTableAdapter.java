@@ -88,8 +88,8 @@ public class IcebergCalciteTableAdapter implements ScannableTable {
 
   /**
    * Returns the number of distinct partition-source columns at the end of this table's row, if Coral can prove that
-   * count for the scan. For example, row {@code (id, title, region)} partitioned by {@code region} has suffix width 1;
-   * a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
+   * count for the scan. For example, row {@code (id, title, datepartition)} partitioned by {@code datepartition} has
+   * suffix width 1; a known unpartitioned table has width 0. An empty result means Coral cannot prove a safe width.
    *
    * <p>The table schema and partition spec must come from the same Iceberg metadata snapshot, and its schema must match
    * the planned scan. Only the exact stock {@link IcebergTable} over an Iceberg {@link org.apache.iceberg.BaseTable}
