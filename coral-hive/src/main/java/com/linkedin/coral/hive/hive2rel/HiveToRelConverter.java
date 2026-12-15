@@ -168,8 +168,10 @@ public class HiveToRelConverter extends ToRelConverter {
           + "' dialect; only the " + SPARK_DIALECT + " dialect is supported (unsupported dialect)");
     }
     return withViewDefaultDatabase(view.getDefaultDatabase(), () -> {
-      SqlNode query = toSqlNode(view.getSql(), null);
-      requireQualifiedOpenHouseRelations(view.name(), query);
+      // The guard reads the authored tree, before normalization derives types and so can fail on a one-part name.
+      SqlNode authored = parseTreeBuilder.process(trimParenthesis(view.getSql()), null);
+      requireQualifiedOpenHouseRelations(view.name(), authored);
+      SqlNode query = normalize(authored, null);
       // Read before validation, which replaces the select list and the FROM item.
       DirectStar directStar = DirectStar.of(query);
       SqlNode validated = getSqlValidator().validate(query);
@@ -412,7 +414,10 @@ public class HiveToRelConverter extends ToRelConverter {
 
   @Override
   public SqlNode toSqlNode(String sql, Table hiveView) {
-    final SqlNode sqlNode = parseTreeBuilder.process(trimParenthesis(sql), hiveView);
+    return normalize(parseTreeBuilder.process(trimParenthesis(sql), hiveView), hiveView);
+  }
+
+  private SqlNode normalize(SqlNode sqlNode, Table hiveView) {
     if (hiveView != null) {
       sqlNode.accept(new FuzzyUnionSqlRewriter(hiveView.getTableName(), this));
     }
