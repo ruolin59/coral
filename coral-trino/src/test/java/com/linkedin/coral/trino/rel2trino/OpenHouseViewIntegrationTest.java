@@ -7,6 +7,7 @@ package com.linkedin.coral.trino.rel2trino;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +28,8 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import com.linkedin.coral.common.catalog.CoralCatalog;
+import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.IcebergTable;
 import com.linkedin.coral.common.catalog.OpenHouseView;
 import com.linkedin.coral.common.types.StructType;
@@ -315,6 +318,64 @@ public class OpenHouseViewIntegrationTest {
     RelNode rel = converter.convertSql("SELECT id FROM legacy.hv");
     assertEquals(scannedTables(rel), Collections.singletonList("default.events"));
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
+  }
+
+  /**
+   * A legacy Hive view read from a native view resolves its own unqualified {@code events} in the converter's
+   * {@code default}, as it does anywhere else, not in the parent's recorded database; the parent's own unqualified
+   * {@code events} still reads {@code reports.events}.
+   */
+  @Test
+  public void testLegacyHiveViewInsideNativeViewResolvesInDefaultDatabase() throws Exception {
+    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
+    provider.put("reports", "over_legacy", sparkView("reports", "over_legacy",
+        "SELECT h.id FROM legacy.hv h JOIN events e ON h.id = e.id", struct(bigintField("id"))).build());
+
+    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "over_legacy");
+    assertEquals(scannedTables(rel), Arrays.asList("default.events", "reports.events"));
+    assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
+  }
+
+  /** A named root, native or legacy, is looked up in the catalog once. */
+  @Test
+  public void testNamedViewIsLookedUpOnce() throws Exception {
+    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
+    Map<String, Integer> lookups = new HashMap<>();
+    CoralCatalog counting = new CoralCatalog() {
+      @Override
+      public CoralTable getTable(String namespace, String tableName) {
+        lookups.merge(namespace + "." + tableName, 1, Integer::sum);
+        return provider.getTable(namespace, tableName);
+      }
+
+      @Override
+      public boolean namespaceExists(String namespace) {
+        return provider.namespaceExists(namespace);
+      }
+
+      @Override
+      public List<String> getAllTables(String namespace) {
+        return provider.getAllTables(namespace);
+      }
+
+      @Override
+      public List<String> getAllNamespaces() {
+        return provider.getAllNamespaces();
+      }
+    };
+    HiveToRelConverter converter = new HiveToRelConverter(counting);
+
+    converter.convertView("reports", "child");
+    converter.convertView("legacy", "hv");
+    assertEquals(lookups.get("reports.child"), Integer.valueOf(1), lookups.toString());
+    assertEquals(lookups.get("legacy.hv"), Integer.valueOf(1), lookups.toString());
+  }
+
+  @Test
+  public void testMissingNamedViewFailsWithNotFound() {
+    RuntimeException failure =
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "absent"));
+    assertEquals(failure.getMessage(), "Table/view not found: reports.absent");
   }
 
   /**

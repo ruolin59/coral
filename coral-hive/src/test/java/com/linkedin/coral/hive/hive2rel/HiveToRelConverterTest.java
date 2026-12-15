@@ -536,6 +536,14 @@ public class HiveToRelConverterTest {
     assertEquals(relToHql(rel), expectedSql);
   }
 
+  @Test(expectedExceptions = RuntimeException.class,
+      expectedExceptionsMessageRegExp = "Cannot process view without catalog or msc: default\\.table_localstore")
+  public void testConvertViewWithLocalMetastoreFails() {
+    Map<String, Map<String, List<String>>> localMetaStore =
+        ImmutableMap.of("default", ImmutableMap.of("table_localstore", ImmutableList.of("name|string")));
+    new HiveToRelConverter(localMetaStore).convertView("default", "table_localstore");
+  }
+
   @Test
   public void testCurrentUser() {
     final String sql = "SELECT current_user() as cu";
