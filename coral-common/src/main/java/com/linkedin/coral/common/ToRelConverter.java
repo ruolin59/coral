@@ -180,6 +180,11 @@ public abstract class ToRelConverter {
   /**
    * Expands a catalog-native {@link OpenHouseView}, whether it is converted directly or reached from another query.
    * Converters that support these views override it; the default rejects them like any other unsupported table.
+   *
+   * <p>The dispatch to this hook is deliberately specific to {@link OpenHouseView}: Hive views are still expanded, but
+   * through the existing path, which works from different metadata and applies its own rewrites (such as the fuzzy
+   * union rewrite). A shared view abstraction is better introduced once another catalog-native view type establishes
+   * what such views have in common.
    */
   protected RelRoot expandOpenHouseView(OpenHouseView view) {
     throw new RuntimeException("Unsupported coral table type for: " + view.name());
