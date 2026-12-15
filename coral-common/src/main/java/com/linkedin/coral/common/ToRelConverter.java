@@ -45,6 +45,7 @@ import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.HiveTable;
 import com.linkedin.coral.common.catalog.IcebergHiveTableConverter;
 import com.linkedin.coral.common.catalog.IcebergTable;
+import com.linkedin.coral.common.catalog.OpenHouseView;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
@@ -166,8 +167,45 @@ public abstract class ToRelConverter {
    * @return Calcite {@link RelNode} representation of hive view definition
    */
   public RelNode convertView(String hiveDbName, String hiveViewName) {
-    SqlNode sqlNode = processView(hiveDbName, hiveViewName);
-    return toRel(sqlNode);
+    if (coralCatalog == null) {
+      return toRel(processView(hiveDbName, hiveViewName));
+    }
+    CoralTable coralTable = lookupCoralTable(hiveDbName, hiveViewName);
+    if (coralTable instanceof OpenHouseView) {
+      return expandOpenHouseView((OpenHouseView) coralTable).rel;
+    }
+    return toRel(processCoralTable(hiveDbName, hiveViewName, coralTable));
+  }
+
+  /**
+   * Expands a catalog-native {@link OpenHouseView}, whether it is converted directly or reached from another query.
+   * Converters that support these views override it; the default rejects them like any other unsupported table.
+   */
+  protected RelRoot expandOpenHouseView(OpenHouseView view) {
+    throw new RuntimeException("Unsupported coral table type for: " + view.name());
+  }
+
+  /**
+   * Expands a view or table referenced from a query being converted: a catalog-native {@link OpenHouseView} through
+   * {@link #expandOpenHouseView}, anything else through the existing view expansion.
+   */
+  protected final RelRoot expandNestedView(String dbName, String tableName) {
+    if (coralCatalog == null) {
+      return convertViewRoot(processView(dbName, tableName), tableName);
+    }
+    CoralTable coralTable = lookupCoralTable(dbName, tableName);
+    if (coralTable instanceof OpenHouseView) {
+      return expandOpenHouseView((OpenHouseView) coralTable);
+    }
+    // A Hive view reached from a native view resolves under the converter's own default database, as it does
+    // anywhere else; outside a native view this changes nothing.
+    return withoutViewDefaultDatabase(
+        () -> convertViewRoot(processCoralTable(dbName, tableName, coralTable), tableName));
+  }
+
+  private RelRoot convertViewRoot(SqlNode viewSqlNode, String tableName) {
+    SqlNode sqlNode = viewSqlNode.accept(new FuzzyUnionSqlRewriter(tableName, this));
+    return getSqlToRelConverter().convertQuery(sqlNode, true, true);
   }
 
   // TODO change back to protected once the relevant tests move to the common package
@@ -207,7 +245,7 @@ public abstract class ToRelConverter {
    *
    * @throws RuntimeException if the catalog does not have it
    */
-  protected final CoralTable lookupCoralTable(String dbName, String tableName) {
+  private CoralTable lookupCoralTable(String dbName, String tableName) {
     CoralTable coralTable = coralCatalog.getTable(dbName, tableName);
     if (coralTable == null) {
       throw new RuntimeException("Table/view not found: " + dbName + "." + tableName);
@@ -218,7 +256,7 @@ public abstract class ToRelConverter {
   /**
    * Creates the parse tree for an already looked up Hive or Iceberg table/view.
    */
-  protected final SqlNode processCoralTable(String dbName, String tableName, CoralTable coralTable) {
+  private SqlNode processCoralTable(String dbName, String tableName, CoralTable coralTable) {
     String stringViewExpandedText;
     org.apache.hadoop.hive.metastore.api.Table table;
 
@@ -345,13 +383,6 @@ public abstract class ToRelConverter {
   }
 
   /**
-   * Returns the catalog this converter was created with, or null when it was created without a {@link CoralCatalog}.
-   */
-  protected final CoralCatalog getCoralCatalog() {
-    return coralCatalog;
-  }
-
-  /**
    * Runs {@code expansion} with unqualified relation names resolving in {@code defaultDatabase} ({@code [hive, db]}
    * ahead of {@code [hive]} and the empty path) instead of the converter's {@code hive.default}. Without a default
    * database only {@code [hive]} and the empty path remain, so an explicit {@code db.table} still resolves and an
@@ -375,7 +406,7 @@ public abstract class ToRelConverter {
    * no native view is being expanded it does nothing and does not touch the catalog reader, so a converter that
    * supplies its own reader behaves as before.
    */
-  protected final RelRoot withoutViewDefaultDatabase(Supplier<RelRoot> expansion) {
+  private RelRoot withoutViewDefaultDatabase(Supplier<RelRoot> expansion) {
     return nativeScopes == 0 ? expansion.get() : withActiveSchemaPaths(null, expansion);
   }
 

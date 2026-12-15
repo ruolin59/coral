@@ -50,7 +50,6 @@ import com.linkedin.coral.common.HiveRelBuilder;
 import com.linkedin.coral.common.IcebergCalciteTableAdapter;
 import com.linkedin.coral.common.ToRelConverter;
 import com.linkedin.coral.common.catalog.CoralCatalog;
-import com.linkedin.coral.common.catalog.CoralTable;
 import com.linkedin.coral.common.catalog.OpenHouseView;
 import com.linkedin.coral.common.types.StructField;
 import com.linkedin.coral.hive.hive2rel.functions.HiveFunctionResolver;
@@ -143,42 +142,10 @@ public class HiveToRelConverter extends ToRelConverter {
   }
 
   /**
-   * Converts a view or table. A catalog-native {@link OpenHouseView} supplied by the {@link CoralCatalog} is expanded from
-   * its authored SQL; everything else keeps the existing conversion.
-   */
-  @Override
-  public RelNode convertView(String hiveDbName, String hiveViewName) {
-    if (getCoralCatalog() == null) {
-      return super.convertView(hiveDbName, hiveViewName);
-    }
-    CoralTable coralTable = lookupCoralTable(hiveDbName, hiveViewName);
-    if (coralTable instanceof OpenHouseView) {
-      return expandNativeView((OpenHouseView) coralTable).rel;
-    }
-    return toRel(processCoralTable(hiveDbName, hiveViewName, coralTable));
-  }
-
-  /**
-   * The nested expansion {@link HiveViewExpander} requests for a view referenced from a query: a native view expands
-   * exactly as a named root does; any other view or table keeps the existing expansion.
+   * The nested expansion {@link HiveViewExpander} requests for a view referenced from a query.
    */
   RelRoot expandViewRoot(String dbName, String tableName) {
-    if (getCoralCatalog() == null) {
-      return convertLegacyView(processView(dbName, tableName), tableName);
-    }
-    CoralTable coralTable = lookupCoralTable(dbName, tableName);
-    if (coralTable instanceof OpenHouseView) {
-      return expandNativeView((OpenHouseView) coralTable);
-    }
-    // A Hive view reached from a native view resolves under the converter's own default database, as it does
-    // anywhere else; outside a native view this changes nothing.
-    return withoutViewDefaultDatabase(
-        () -> convertLegacyView(processCoralTable(dbName, tableName, coralTable), tableName));
-  }
-
-  private RelRoot convertLegacyView(SqlNode viewSqlNode, String tableName) {
-    SqlNode sqlNode = viewSqlNode.accept(new FuzzyUnionSqlRewriter(tableName, this));
-    return getSqlToRelConverter().convertQuery(sqlNode, true, true);
+    return expandNestedView(dbName, tableName);
   }
 
   /**
@@ -187,7 +154,8 @@ public class HiveToRelConverter extends ToRelConverter {
    * names by position: the count must match, and a rename is added only when the names differ. Computed types are
    * kept.
    */
-  private RelRoot expandNativeView(OpenHouseView view) {
+  @Override
+  protected RelRoot expandOpenHouseView(OpenHouseView view) {
     if (!SPARK_DIALECT.equalsIgnoreCase(view.getDialect())) {
       throw new UnsupportedOperationException("The view " + view.name() + " is authored in the '" + view.getDialect()
           + "' dialect; only the " + SPARK_DIALECT + " dialect is supported (unsupported dialect)");
