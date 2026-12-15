@@ -24,6 +24,7 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.types.Types;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -68,11 +69,11 @@ public class OpenHouseViewIntegrationTest {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Root and nested native views, each in its own recorded default database
+  // Root and nested native views over qualified persistent relations
   // ---------------------------------------------------------------------------------------------
 
   @Test
-  public void testNestedViewsResolveToBaseTablesWithPerViewDatabaseScope() throws Exception {
+  public void testQualifiedNestedViewsResolveToBaseTables() throws Exception {
     Resolution resolution = resolve(provider, "reports", "root");
 
     // Plan: only the real physical inputs, no views and no decoys from the owner's or the default database.
@@ -114,21 +115,22 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * Each definition uses its own recorded database: the parent {@code reports.after_child} reads its own unqualified
-   * {@code events} as {@code reports.events} while its child (recorded database {@code tracking}) reads
+   * The qualified parent {@code reports.after_child} reads {@code reports.events} while its child reads
    * {@code tracking.events}. On the same converter instance, ordinary SQL outside any view still resolves unqualified
-   * names in {@code default} after both a successful and a failed native expansion (outer cleanup). Calcite validates
-   * the whole parent before converting the child, so this does not observe restoring the parent's scope after an inner
-   * definition; that is reviewed structurally.
+   * names in {@code default} after both a successful native expansion and one rejected for an unqualified relation
+   * (outer cleanup). Calcite validates the whole parent before converting the child, so this does not observe restoring
+   * the parent's scope after an inner definition; that is reviewed structurally.
    */
   @Test
   public void testDefaultDatabaseScopeIsPerViewAndRestored() throws Exception {
     provider.put("reports", "after_child",
         sparkView("reports", "after_child",
-            "SELECT c.id, c.label_name, e.region FROM child c JOIN events e ON c.id = e.id",
+            "SELECT c.id, c.label_name, e.region FROM reports.child c JOIN reports.events e ON c.id = e.id",
             struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
-    provider.put("reports", "no_default", OpenHouseView.builder("reports", "no_default").sql("SELECT id FROM events")
-        .dialect("spark").schema(struct(bigintField("id"))).build());
+    provider.put("reports", "no_default",
+        OpenHouseView.builder("reports", "no_default")
+            .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
+            .schema(struct(bigintField("id"))).build());
     HiveToRelConverter converter = new HiveToRelConverter(provider);
 
     RelNode parent = converter.convertView("reports", "after_child");
@@ -138,7 +140,9 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
 
-    expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default"));
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
+        "reports.no_default", "events");
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
   }
@@ -147,23 +151,25 @@ public class OpenHouseViewIntegrationTest {
   // Recorded default databases
   // ---------------------------------------------------------------------------------------------
 
-  @DataProvider(name = "unusableDefaultDatabase")
-  public Object[][] unusableDefaultDatabase() {
-    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports", "sub") } };
+  @DataProvider(name = "recordedDefaultDatabase")
+  public Object[][] recordedDefaultDatabase() {
+    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports",
+        "sub") }, { "usable", Collections.singletonList("reports") } };
   }
 
   /**
-   * An unqualified reference needs a usable recorded default database: it must not fall back to the containing view's
-   * database ({@code reports.events}), Hive's {@code default.events}, or either level of the multi-level namespace
-   * {@code [reports, sub]} ({@code reports.events}, {@code sub.events}); all of them exist. The failure is the ordinary
-   * missing-relation error for {@code events}. A fully qualified view with the same namespace resolves on the same
-   * provider ({@link #testFullyQualifiedReferencesNeedNoDefaultDatabase}).
+   * A one-part persistent relation is rejected whatever the recorded default database: absent, multi-level
+   * {@code [reports, sub]}, or a usable {@code reports} whose {@code reports.events} exists. It must not bind
+   * {@code reports.events}, Hive's {@code default.events} or {@code sub.events}, all of which exist. A fully qualified
+   * view with the same namespace resolves on the same provider
+   * ({@link #testFullyQualifiedReferencesNeedNoDefaultDatabase}).
    */
-  @Test(dataProvider = "unusableDefaultDatabase")
-  public void testUnqualifiedReferenceWithoutUsableDefaultDatabaseFails(String description,
+  @Test(dataProvider = "recordedDefaultDatabase")
+  public void testUnqualifiedPersistentRelationFailsForAnyDefaultDatabase(String description,
       List<String> defaultNamespace) throws Exception {
-    OpenHouseView.Builder view = OpenHouseView.builder("reports", "no_default").sql("SELECT id FROM events")
-        .dialect("spark").schema(struct(bigintField("id")));
+    OpenHouseView.Builder view = OpenHouseView.builder("reports", "no_default")
+        .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
+        .schema(struct(bigintField("id")));
     if (defaultNamespace != null) {
       view.defaultNamespace(defaultNamespace);
     }
@@ -171,10 +177,10 @@ public class OpenHouseViewIntegrationTest {
 
     // Control: views with usable defaults resolve with the same provider.
     resolve(provider, "reports", "root");
-    RuntimeException failure = expectThrows(RuntimeException.class,
-        () -> new HiveToRelConverter(provider).convertView("reports", "no_default"));
-    assertTrue(anyMessageMatches(failure, "(?i)^(?!.*\\bselect\\b).*'events'.*\\bnot found\\b"),
-        "Expected the missing-relation reason for 'events':\n" + chainMessages(failure));
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class,
+            () -> new HiveToRelConverter(provider).convertView("reports", "no_default")),
+        "reports.no_default", "events");
   }
 
   @Test
@@ -207,7 +213,7 @@ public class OpenHouseViewIntegrationTest {
             sparkView("reports", "renamed", "SELECT id, upper(label) FROM tracking.events",
                 struct(bigintField("userId"), stringField("Label_Upper"))).build())
         .put("reports", "renamed_parent",
-            sparkView("reports", "renamed_parent", "SELECT Label_Upper, userId FROM renamed",
+            sparkView("reports", "renamed_parent", "SELECT Label_Upper, userId FROM reports.renamed",
                 struct(stringField("Label_Upper"), bigintField("userId"))).build())
         .put("reports", "too_wide",
             sparkView("reports", "too_wide", "SELECT id, label FROM tracking.events", struct(bigintField("id")))
@@ -320,20 +326,35 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
-  /**
-   * A legacy Hive view read from a native view resolves its own unqualified {@code events} in the converter's
-   * {@code default}, as it does anywhere else, not in the parent's recorded database; the parent's own unqualified
-   * {@code events} still reads {@code reports.events}.
-   */
-  @Test
-  public void testLegacyHiveViewInsideNativeViewResolvesInDefaultDatabase() throws Exception {
-    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
-    provider.put("reports", "over_legacy", sparkView("reports", "over_legacy",
-        "SELECT h.id FROM legacy.hv h JOIN events e ON h.id = e.id", struct(bigintField("id"))).build());
+  @DataProvider(name = "legacyChildParentDefault")
+  public Object[][] legacyChildParentDefault() {
+    return new Object[][] { { "recorded", Collections.singletonList("reports") }, { "absent", null } };
+  }
 
-    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "over_legacy");
+  /**
+   * A legacy Hive view read from a native view keeps resolving its own unqualified {@code events} in the converter's
+   * {@code default}, as it does anywhere else, whether the parent records a usable default database or none; strict
+   * qualification applies only to native SQL, and the parent's {@code reports.events} is qualified. Ordinary SQL on the
+   * same converter still resolves in {@code default} afterwards.
+   */
+  @Test(dataProvider = "legacyChildParentDefault")
+  public void testLegacyHiveViewInsideNativeViewResolvesInDefaultDatabase(String description,
+      List<String> defaultNamespace) throws Exception {
+    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
+    OpenHouseView.Builder parent = OpenHouseView.builder("reports", "over_legacy")
+        .sql("SELECT h.id FROM legacy.hv h JOIN reports.events e ON h.id = e.id").dialect("spark")
+        .schema(struct(bigintField("id")));
+    if (defaultNamespace != null) {
+      parent.defaultNamespace(defaultNamespace);
+    }
+    provider.put("reports", "over_legacy", parent.build());
+    HiveToRelConverter converter = new HiveToRelConverter(provider);
+
+    RelNode rel = converter.convertView("reports", "over_legacy");
     assertEquals(scannedTables(rel), Arrays.asList("default.events", "reports.events"));
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
+    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
+        Collections.singletonList("default.events"));
   }
 
   /** A named root, native or legacy, is looked up in the catalog once. */
@@ -411,6 +432,99 @@ public class OpenHouseViewIntegrationTest {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Strict qualification: one-part names bind only to visible CTEs
+  // ---------------------------------------------------------------------------------------------
+
+  /** The specific strict-qualification failure, as thrown or as a cause of a nested expansion's failure. */
+  private static void assertUnqualifiedRelation(Throwable failure, String view, String relation) {
+    String expected = "OpenHouse view " + view + " references unqualified relation '" + relation + "'; use db.name";
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof UnsupportedOperationException && expected.equals(cause.getMessage())) {
+        return;
+      }
+    }
+    fail("Expected UnsupportedOperationException \"" + expected + "\":\n" + chainMessages(failure));
+  }
+
+  /**
+   * A LATERAL VIEW over a qualified table: the exploded {@code tags} is a one-part column expression, not a relation.
+   */
+  @Test
+  public void testLateralViewOverQualifiedTableAcceptsColumnExpression() throws Exception {
+    provider.put("tracking", "tagged",
+        icebergTable("tracking", "tagged",
+            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
+    provider.put("reports", "exploded",
+        sparkView("reports", "exploded", "SELECT id, tag FROM tracking.tagged LATERAL VIEW EXPLODE(tags) x AS tag",
+            struct(bigintField("id"), stringField("tag"))).build());
+
+    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "exploded");
+    assertEquals(scannedTables(rel), Collections.singletonList("tracking.tagged"));
+    assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("id", "tag"));
+  }
+
+  /**
+   * One-part names that match an earlier visible CTE exactly, including its mixed case {@code Events}, bind to it in
+   * later CTE items, a FROM subquery, both set-operation arms and an expression subquery; only the qualified
+   * {@code tracking.events} is read, never the decoy {@code reports.events} in the recorded default database.
+   */
+  @Test
+  public void testVisibleCteNamesResolveInNestedQueriesAndExpressions() throws Exception {
+    provider.put("reports", "cte_scopes",
+        sparkView("reports", "cte_scopes",
+            "WITH Events AS (SELECT id FROM tracking.events), seen AS (SELECT id FROM Events) "
+                + "SELECT d.id FROM (SELECT id FROM seen UNION ALL SELECT id FROM Events) d "
+                + "WHERE d.id IN (SELECT id FROM Events) ORDER BY id",
+            struct(bigintField("id"))).build());
+
+    RelNode rel = new HiveToRelConverter(provider).convertView("reports", "cte_scopes");
+    assertEquals(new TreeSet<>(scannedTables(rel)), Collections.singleton("tracking.events"));
+    assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
+  }
+
+  @DataProvider(name = "invisibleCteReference")
+  public Object[][] invisibleCteReference() {
+    return new Object[][] {
+        // Calcite binds CTE names by exact case, so `events` is not the CTE `Events`.
+        { "case mismatch", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events", "events" },
+        // An item does not see itself.
+        { "self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", "events" } };
+  }
+
+  /**
+   * A one-part name that is not a visible CTE is rejected even though the recorded default database {@code reports}
+   * has a relation of that name; the failure names the view and the bare relation.
+   */
+  @Test(dataProvider = "invisibleCteReference")
+  public void testOnePartNameNotVisibleAsCteFails(String description, String sql, String relation) throws Exception {
+    provider.put("reports", "bad", sparkView("reports", "bad", sql, struct(bigintField("id"))).build());
+
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "bad")),
+        "reports.bad", relation);
+  }
+
+  /**
+   * A CTE item does not see a later item: in the child {@code reports.bad}, reached only through a qualified parent,
+   * the forward reference to {@code child} is rejected although the persistent view {@code reports.child} exists, and
+   * the parent's failure names the offending child and the bare relation.
+   */
+  @Test
+  public void testForwardCteReferenceInNestedViewFails() throws Exception {
+    provider.put("reports", "bad",
+        sparkView("reports", "bad",
+            "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
+            struct(bigintField("id"))).build());
+    provider.put("reports", "over_bad",
+        sparkView("reports", "over_bad", "SELECT id FROM reports.bad", struct(bigintField("id"))).build());
+
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "over_bad")),
+        "reports.bad", "child");
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // A sole direct star over one physical Iceberg table after allowed column additions
   // ---------------------------------------------------------------------------------------------
 
@@ -468,8 +582,9 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * A sole {@code T.*} (ordinary alias, case-different qualifier, scalar filter) in a view whose recorded default
-   * database {@code tracking} is not its own keeps its stored output after a column is added just before the
+   * A sole {@code T.*} (ordinary alias, case-different qualifier, scalar filter) over the qualified
+   * {@code tracking.parted}, in a view whose recorded default database is not its own, keeps its stored output after a
+   * column is added just before the
    * partition-source suffix. {@code tracking.parted(id, event_time, region_key)} is partitioned by
    * {@code bucket(region_key, 8)}, {@code truncate(region_key, 4)} and {@code day(event_time)}: two distinct sources
    * listed in the reverse of their schema order, with partition field names unlike the sources, and stored aliases
@@ -500,13 +615,14 @@ public class OpenHouseViewIntegrationTest {
     // The stored declaration of the required physical id is an optional string.
     StructType stored = struct(stringField("key"), timestampField("day"), stringField("region"));
     provider.put("reports", "parted_star",
-        OpenHouseView.builder("reports", "parted_star").sql("SELECT T.* FROM parted t WHERE t.id > 0").dialect("spark")
-            .schema(stored).defaultNamespace(Collections.singletonList("tracking")).build());
+        OpenHouseView.builder("reports", "parted_star").sql("SELECT T.* FROM tracking.parted t WHERE t.id > 0")
+            .dialect("spark").schema(stored).defaultNamespace(Collections.singletonList("tracking")).build());
     provider.put("reports", "parted_explicit",
         sparkView("reports", "parted_explicit", "SELECT id, event_time, region_key FROM tracking.parted", stored)
             .build());
-    provider.put("reports", "parted_parent", sparkView("reports", "parted_parent",
-        "SELECT c.region, c.key FROM parted_star c", struct(stringField("region"), bigintField("key"))).build());
+    provider.put("reports", "parted_parent",
+        sparkView("reports", "parted_parent", "SELECT c.region, c.key FROM reports.parted_star c",
+            struct(stringField("region"), bigintField("key"))).build());
     Schema micros = org.apache.avro.LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
 
     for (int generation = 0; generation < 2; generation++) {
@@ -576,7 +692,7 @@ public class OpenHouseViewIntegrationTest {
         putTable("tracking", "plain", schemaOf("id", "title"), PartitionSpec.unpartitioned());
     provider.put("reports", "plain_star", sparkView("reports", "plain_star", "SELECT * FROM tracking.plain",
         struct(bigintField("a_id"), stringField("a_title"))).build());
-    provider.put("reports", "plain_parent", sparkView("reports", "plain_parent", "SELECT * FROM plain_star",
+    provider.put("reports", "plain_parent", sparkView("reports", "plain_parent", "SELECT * FROM reports.plain_star",
         struct(bigintField("p_id"), stringField("p_title"))).build());
     provider.put("legacy", "plain_hv",
         hiveView("legacy", "plain_hv", "SELECT id, title FROM tracking.plain", "id", "title"));

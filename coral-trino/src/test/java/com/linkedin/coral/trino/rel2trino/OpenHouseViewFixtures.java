@@ -253,9 +253,9 @@ final class OpenHouseViewFixtures {
    * the same shapes are {@code reports.events}, {@code default.events}, {@code sub.events} and {@code default.child};
    * reading any of them from {@code reports.root} is a scoping bug.
    *
-   * <p>Views: {@code reports.root} (default database {@code reports}) reads unqualified {@code child} through a CTE
-   * named {@code events}; {@code reports.child} records default database {@code tracking}, reads unqualified
-   * {@code events} and explicit {@code lookup.labels}.
+   * <p>Views: {@code reports.root} (default database {@code reports}) reads {@code reports.child} through a CTE named
+   * {@code events}; {@code reports.child} records default database {@code tracking} and reads {@code tracking.events}
+   * and {@code lookup.labels}. Persistent relations are qualified; only the visible CTE is one-part.
    */
   static FixtureCatalog standardProvider() {
     FixtureCatalog provider = new FixtureCatalog();
@@ -275,13 +275,13 @@ final class OpenHouseViewFixtures {
 
     provider.put("reports", "root",
         sparkView("reports", "root",
-            "WITH events AS (SELECT id, label, label_name FROM child WHERE id > 10) "
+            "WITH events AS (SELECT id, label, label_name FROM reports.child WHERE id > 10) "
                 + "SELECT events.id, concat(events.label, events.id) AS tag, events.label_name FROM events",
             struct(bigintField("id"), stringField("tag"), stringField("label_name"))).build());
     provider.put("reports", "child",
         OpenHouseView.builder("reports", "child")
             .sql("SELECT e.id, nvl(e.label, 'none') AS label, l.name AS label_name "
-                + "FROM events e LEFT JOIN lookup.labels l ON e.id = l.label_id WHERE e.region = 'us'")
+                + "FROM tracking.events e LEFT JOIN lookup.labels l ON e.id = l.label_id WHERE e.region = 'us'")
             .dialect("spark").schema(struct(bigintField("id"), stringField("label"), stringField("label_name")))
             .defaultNamespace(Collections.singletonList("tracking")).build());
     return provider;
