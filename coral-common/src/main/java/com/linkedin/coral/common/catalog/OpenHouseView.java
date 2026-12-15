@@ -20,16 +20,17 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 /**
  * An OpenHouse view handed to Coral by a {@link CoralCatalog}: its identity, the authored
- * SQL, the dialect it was authored in, the published row and the namespace its unqualified relation names were
- * authored against.
+ * SQL, the dialect it was authored in, the published row and the namespace it was authored against.
  *
  * <p>The provider selects the current version, its authored SQL representation and the matching published schema from
  * one consistent read of its metadata, and returns this value from {@link CoralCatalog#getTable}. The provider owns
  * metadata consistency across repeated reads and the lifecycle of its resources; Coral reads a view's definition when
  * it expands it and keeps nothing.
  *
- * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, one- or two-part relation names, and
- * acyclic view chains. Unqualified names resolve in {@link #getDefaultDatabase() the recorded default database}.
+ * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, two-part ({@code db.name}) persistent
+ * relation names, and acyclic view chains. A one-part name is accepted only when it refers to a visible common table
+ * expression; any other one-part relation is rejected rather than resolved against
+ * {@link #getDefaultDatabase() the recorded default database}.
  * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
  * not yet supported.
  * Results are published by position under stored names; arity must match and computed types are retained.
@@ -112,8 +113,9 @@ public final class OpenHouseView implements CoralTable {
   }
 
   /**
-   * Returns the database that unqualified relation names in the SQL resolve in: the recorded default namespace when it
-   * names exactly one database, otherwise empty (no owner or {@code default} database is substituted).
+   * Returns the recorded default namespace when it names exactly one database, otherwise empty (no owner or
+   * {@code default} database is substituted). Persistent relations in the SQL must be qualified, so this does not
+   * make a one-part relation name valid.
    */
   public Optional<String> getDefaultDatabase() {
     if (defaultNamespace != null && defaultNamespace.size() == 1 && !defaultNamespace.get(0).isEmpty()) {

@@ -6,9 +6,12 @@
 package com.linkedin.coral.hive.hive2rel;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.calcite.adapter.java.JavaTypeFactory;
@@ -29,11 +32,14 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlJoin;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.SqlWith;
+import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.util.ChainedSqlOperatorTable;
 import org.apache.calcite.sql.validate.SqlValidator;
@@ -149,10 +155,11 @@ public class HiveToRelConverter extends ToRelConverter {
   }
 
   /**
-   * Expands a Spark-authored native view through the existing parser, validator and converter, with its unqualified
-   * names resolving in its recorded default database. The visible outputs are published under the view's published
-   * names by position: the count must match, and a rename is added only when the names differ. Computed types are
-   * kept.
+   * Expands a Spark-authored native view through the existing parser, validator and converter. Every persistent
+   * relation in its SQL must be written {@code db.name}: a one-part name is accepted only when it is a visible common
+   * table expression, and is otherwise rejected (see {@link #requireQualifiedOpenHouseRelations}) rather than
+   * resolved against a default database. The visible outputs are published under the view's published names by
+   * position: the count must match, and a rename is added only when the names differ. Computed types are kept.
    */
   @Override
   protected RelRoot expandOpenHouseView(OpenHouseView view) {
@@ -162,6 +169,7 @@ public class HiveToRelConverter extends ToRelConverter {
     }
     return withViewDefaultDatabase(view.getDefaultDatabase(), () -> {
       SqlNode query = toSqlNode(view.getSql(), null);
+      requireQualifiedOpenHouseRelations(view.name(), query);
       // Read before validation, which replaces the select list and the FROM item.
       DirectStar directStar = DirectStar.of(query);
       SqlNode validated = getSqlValidator().validate(query);
@@ -186,6 +194,69 @@ public class HiveToRelConverter extends ToRelConverter {
       }
       return RelRoot.of(rel, root.kind);
     });
+  }
+
+  /**
+   * Rejects a one-part relation name in a relation-source position that is not a visible common table expression,
+   * so a native view never depends on a default database for its persistent relations. A WITH item sees the items
+   * before it, and the WITH body sees all of them; names bind by exact case and do not leak out of their query.
+   * Column expressions, aliases, LATERAL/UNNEST operands and JOIN predicates are not relation sources; subqueries
+   * inside them are still checked.
+   */
+  static void requireQualifiedOpenHouseRelations(String viewName, SqlNode query) {
+    checkQuery(viewName, query, Collections.emptySet());
+  }
+
+  private static void checkQuery(String viewName, SqlNode node, Set<String> ctes) {
+    if (node instanceof SqlWith) {
+      SqlWith with = (SqlWith) node;
+      Set<String> visible = ctes;
+      for (SqlNode item : with.withList) {
+        SqlWithItem withItem = (SqlWithItem) item;
+        checkQuery(viewName, withItem.query, visible);
+        visible = new HashSet<>(visible);
+        visible.add(withItem.name.getSimple());
+      }
+      checkQuery(viewName, with.body, visible);
+    } else if (node instanceof SqlSelect) {
+      SqlSelect select = (SqlSelect) node;
+      checkQuery(viewName, select.getSelectList(), ctes);
+      checkSource(viewName, select.getFrom(), ctes);
+      checkQuery(viewName, select.getWhere(), ctes);
+      checkQuery(viewName, select.getGroup(), ctes);
+      checkQuery(viewName, select.getHaving(), ctes);
+      checkQuery(viewName, select.getWindowList(), ctes);
+      checkQuery(viewName, select.getOrderList(), ctes);
+      checkQuery(viewName, select.getOffset(), ctes);
+      checkQuery(viewName, select.getFetch(), ctes);
+    } else if (node instanceof SqlNodeList) {
+      for (SqlNode element : (SqlNodeList) node) {
+        checkQuery(viewName, element, ctes);
+      }
+    } else if (node instanceof SqlCall) {
+      for (SqlNode operand : ((SqlCall) node).getOperandList()) {
+        checkQuery(viewName, operand, ctes);
+      }
+    }
+  }
+
+  private static void checkSource(String viewName, SqlNode source, Set<String> ctes) {
+    if (source instanceof SqlIdentifier) {
+      SqlIdentifier relation = (SqlIdentifier) source;
+      if (relation.names.size() == 1 && !ctes.contains(relation.names.get(0))) {
+        throw new UnsupportedOperationException("OpenHouse view " + viewName + " references unqualified relation '"
+            + relation.names.get(0) + "'; use db.name");
+      }
+    } else if (source instanceof SqlJoin) {
+      SqlJoin join = (SqlJoin) source;
+      checkSource(viewName, join.getLeft(), ctes);
+      checkSource(viewName, join.getRight(), ctes);
+      checkQuery(viewName, join.getCondition(), ctes);
+    } else if (source != null && source.getKind() == SqlKind.AS) {
+      checkSource(viewName, ((SqlCall) source).operand(0), ctes);
+    } else {
+      checkQuery(viewName, source, ctes);
+    }
   }
 
   /**
