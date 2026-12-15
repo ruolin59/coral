@@ -446,15 +446,20 @@ public class OpenHouseViewIntegrationTest {
     fail("Expected UnsupportedOperationException \"" + expected + "\":\n" + chainMessages(failure));
   }
 
+  /** {@code tracking.tagged(id bigint, tags array<string>)}. */
+  private void putTaggedTable() {
+    provider.put("tracking", "tagged",
+        icebergTable("tracking", "tagged",
+            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
+  }
+
   /**
    * A LATERAL VIEW over a qualified table: the exploded {@code tags} is a one-part column expression, not a relation.
    */
   @Test
   public void testLateralViewOverQualifiedTableAcceptsColumnExpression() throws Exception {
-    provider.put("tracking", "tagged",
-        icebergTable("tracking", "tagged",
-            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
-                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
+    putTaggedTable();
     provider.put("reports", "exploded",
         sparkView("reports", "exploded", "SELECT id, tag FROM tracking.tagged LATERAL VIEW EXPLODE(tags) x AS tag",
             struct(bigintField("id"), stringField("tag"))).build());
@@ -462,6 +467,31 @@ public class OpenHouseViewIntegrationTest {
     RelNode rel = new HiveToRelConverter(provider).convertView("reports", "exploded");
     assertEquals(scannedTables(rel), Collections.singletonList("tracking.tagged"));
     assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("id", "tag"));
+  }
+
+  /**
+   * The unqualified relation is reported before the authored SQL is normalized: with no recorded default database,
+   * {@code tags[0]} over the unqualified {@code tagged} gives the strict-qualification error, not a missing-object or
+   * type-derivation failure. The same array expression over {@code tracking.tagged} converts, indexing to a string.
+   */
+  @Test
+  public void testUnqualifiedRelationIsRejectedBeforeNormalization() throws Exception {
+    putTaggedTable();
+    provider.put("reports", "indexed", OpenHouseView.builder("reports", "indexed")
+        .sql("SELECT tags[0] AS tag FROM tracking.tagged").dialect("spark").schema(struct(stringField("tag"))).build());
+    provider.put("reports", "indexed_unqualified", OpenHouseView.builder("reports", "indexed_unqualified")
+        .sql("SELECT tags[0] AS tag FROM tagged").dialect("spark").schema(struct(stringField("tag"))).build());
+
+    Resolution indexed = resolve(provider, "reports", "indexed");
+    assertEquals(scannedTables(indexed.rel), Collections.singletonList("tracking.tagged"));
+    assertEquals(indexed.rel.getRowType().getFieldNames(), Collections.singletonList("tag"));
+    assertEquals(relTypes(indexed.rel), Collections.singletonList(SqlTypeName.VARCHAR));
+    assertEquals(trinoTableNames(indexed.trino), Collections.singletonList("tracking.tagged"), indexed.trinoSql);
+
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class,
+            () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")),
+        "reports.indexed_unqualified", "tagged");
   }
 
   /**
