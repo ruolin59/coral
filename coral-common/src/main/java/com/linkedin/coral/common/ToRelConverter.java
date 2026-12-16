@@ -167,14 +167,11 @@ public abstract class ToRelConverter {
    * @return Calcite {@link RelNode} representation of hive view definition
    */
   public RelNode convertView(String hiveDbName, String hiveViewName) {
-    if (coralCatalog == null) {
-      return toRel(processView(hiveDbName, hiveViewName));
-    }
-    CoralTable coralTable = lookupCoralTable(hiveDbName, hiveViewName);
+    CoralTable coralTable = coralCatalog == null ? null : lookupCoralTable(hiveDbName, hiveViewName);
     if (coralTable instanceof OpenHouseView) {
       return expandOpenHouseView((OpenHouseView) coralTable).rel;
     }
-    return toRel(processViewWithCoralCatalog(hiveDbName, hiveViewName, coralTable));
+    return toRel(processView(hiveDbName, hiveViewName, coralTable));
   }
 
   /**
@@ -204,8 +201,7 @@ public abstract class ToRelConverter {
     }
     // A Hive view reached from a native view resolves under the converter's own default database, as it does
     // anywhere else; outside a native view this changes nothing.
-    return withoutViewDefaultDatabase(
-        () -> convertViewRoot(processViewWithCoralCatalog(dbName, tableName, coralTable), tableName));
+    return withoutViewDefaultDatabase(() -> convertViewRoot(processView(dbName, tableName, coralTable), tableName));
   }
 
   private RelRoot convertViewRoot(SqlNode viewSqlNode, String tableName) {
@@ -229,13 +225,7 @@ public abstract class ToRelConverter {
    */
   @VisibleForTesting
   public SqlNode processView(String dbName, String tableName) {
-    if (coralCatalog != null) {
-      return processViewWithCoralCatalog(dbName, tableName, lookupCoralTable(dbName, tableName));
-    } else if (msc != null) {
-      return processViewWithMsc(dbName, tableName);
-    } else {
-      throw new RuntimeException("Cannot process view without catalog or msc: " + dbName + "." + tableName);
-    }
+    return processView(dbName, tableName, null);
   }
 
   /**
@@ -252,9 +242,20 @@ public abstract class ToRelConverter {
   }
 
   /**
-   * Processes an already looked up table/view from the CoralCatalog (supports Hive and Iceberg tables).
+   * Creates a parse tree for a table/view. With a {@link CoralCatalog} (supporting Hive and Iceberg tables) it uses
+   * {@code coralTable} when the caller has already looked it up, and otherwise looks it up; without one it falls back
+   * to the {@link HiveMetastoreClient}.
    */
-  private SqlNode processViewWithCoralCatalog(String dbName, String tableName, CoralTable coralTable) {
+  private SqlNode processView(String dbName, String tableName, CoralTable coralTable) {
+    if (coralCatalog == null) {
+      if (msc != null) {
+        return processViewWithMsc(dbName, tableName);
+      }
+      throw new RuntimeException("Cannot process view without catalog or msc: " + dbName + "." + tableName);
+    }
+    if (coralTable == null) {
+      coralTable = lookupCoralTable(dbName, tableName);
+    }
     String stringViewExpandedText;
     org.apache.hadoop.hive.metastore.api.Table table;
 
