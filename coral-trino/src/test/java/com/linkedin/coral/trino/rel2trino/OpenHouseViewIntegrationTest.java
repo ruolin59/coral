@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -336,6 +337,11 @@ public class OpenHouseViewIntegrationTest {
    * {@code default}, as it does anywhere else, whether the parent records a usable default database or none; strict
    * qualification applies only to native SQL, and the parent's {@code reports.events} is qualified. Ordinary SQL on the
    * same converter still resolves in {@code default} afterwards.
+   *
+   * <p>The schema paths the converter's own catalog reader reports at each real catalog lookup show the scopes: the
+   * parent's {@code reports.events} is looked up under {@code [[hive], []]} whatever the recorded default, the Hive
+   * child's {@code events} under the converter's {@code [[hive, default], [hive], []]}, and so is ordinary SQL
+   * afterwards. The lookup of {@code legacy.hv} itself happens in the parent's scope and is not asserted.
    */
   @Test(dataProvider = "legacyChildParentDefault")
   public void testLegacyHiveViewInsideNativeViewResolvesInDefaultDatabase(String description,
@@ -348,13 +354,71 @@ public class OpenHouseViewIntegrationTest {
       parent.defaultNamespace(defaultNamespace);
     }
     provider.put("reports", "over_legacy", parent.build());
-    HiveToRelConverter converter = new HiveToRelConverter(provider);
+    Map<String, Set<List<List<String>>>> lookupPaths = new HashMap<>();
+    PathRecordingCatalog catalog = new PathRecordingCatalog(provider, lookupPaths);
+    ReaderExposingConverter converter = new ReaderExposingConverter(catalog);
+    catalog.reader = converter.reader();
+    List<List<String>> nativePaths = Arrays.asList(Collections.singletonList("hive"), Collections.emptyList());
+    List<List<String>> legacyPaths =
+        Arrays.asList(Arrays.asList("hive", "default"), Collections.singletonList("hive"), Collections.emptyList());
 
     RelNode rel = converter.convertView("reports", "over_legacy");
     assertEquals(scannedTables(rel), Arrays.asList("default.events", "reports.events"));
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
+    assertEquals(lookupPaths.get("reports.events"), Collections.singleton(nativePaths), lookupPaths.toString());
+    assertEquals(lookupPaths.get("default.events"), Collections.singleton(legacyPaths), lookupPaths.toString());
+
+    lookupPaths.clear();
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
+    assertEquals(lookupPaths.get("default.events"), Collections.singleton(legacyPaths), lookupPaths.toString());
+  }
+
+  /** Exposes the converter's own cached catalog reader, the one its validator resolves names with. */
+  private static final class ReaderExposingConverter extends HiveToRelConverter {
+    ReaderExposingConverter(CoralCatalog catalog) {
+      super(catalog);
+    }
+
+    CalciteCatalogReader reader() {
+      return getCalciteCatalogReader();
+    }
+  }
+
+  /** Delegates to a catalog, recording the reader's schema paths at each table lookup once a reader is attached. */
+  private static final class PathRecordingCatalog implements CoralCatalog {
+    private final CoralCatalog delegate;
+    private final Map<String, Set<List<List<String>>>> lookupPaths;
+    private CalciteCatalogReader reader;
+
+    PathRecordingCatalog(CoralCatalog delegate, Map<String, Set<List<List<String>>>> lookupPaths) {
+      this.delegate = delegate;
+      this.lookupPaths = lookupPaths;
+    }
+
+    @Override
+    public CoralTable getTable(String namespace, String tableName) {
+      if (reader != null) {
+        lookupPaths.computeIfAbsent(namespace + "." + tableName, k -> new LinkedHashSet<>())
+            .add(reader.getSchemaPaths());
+      }
+      return delegate.getTable(namespace, tableName);
+    }
+
+    @Override
+    public boolean namespaceExists(String namespace) {
+      return delegate.namespaceExists(namespace);
+    }
+
+    @Override
+    public List<String> getAllTables(String namespace) {
+      return delegate.getAllTables(namespace);
+    }
+
+    @Override
+    public List<String> getAllNamespaces() {
+      return delegate.getAllNamespaces();
+    }
   }
 
   /** A named root, native or legacy, is looked up in the catalog once. */
