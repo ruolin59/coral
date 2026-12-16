@@ -327,51 +327,51 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
-  @DataProvider(name = "legacyChildParentDefault")
-  public Object[][] legacyChildParentDefault() {
-    return new Object[][] { { "recorded", Collections.singletonList("reports") }, { "absent", null } };
-  }
-
   /**
-   * A legacy Hive view read from a native view keeps resolving its own unqualified {@code events} in the converter's
-   * {@code default}, as it does anywhere else, whether the parent records a usable default database or none; strict
-   * qualification applies only to native SQL, and the parent's {@code reports.events} is qualified. Ordinary SQL on the
-   * same converter still resolves in {@code default} afterwards.
-   *
-   * <p>The schema paths the converter's own catalog reader reports at each real catalog lookup show the scopes: the
-   * parent's {@code reports.events} is looked up under {@code [[hive], []]} whatever the recorded default, the Hive
-   * child's {@code events} under the converter's {@code [[hive, default], [hive], []]}, and so is ordinary SQL
-   * afterwards. The lookup of {@code legacy.hv} itself happens in the parent's scope and is not asserted.
+   * A native view and the native child it reads look up their relations under the fixed no-default schema paths
+   * {@code [[hive], []]}, whatever the recorded default database of either, and the converter's own paths
+   * ({@code [[hive, default], [hive], []]}) are back in effect afterwards, both after a successful expansion and after
+   * one rejected for an unqualified relation. The schema paths the converter's own catalog reader reports at each real
+   * catalog lookup show the scopes; the lookup of the named root itself precedes its scope and is not asserted.
    */
-  @Test(dataProvider = "legacyChildParentDefault")
-  public void testLegacyHiveViewInsideNativeViewResolvesInDefaultDatabase(String description,
-      List<String> defaultNamespace) throws Exception {
-    provider.put("legacy", "hv", hiveView("legacy", "hv", "SELECT id FROM events", "id"));
-    OpenHouseView.Builder parent = OpenHouseView.builder("reports", "over_legacy")
-        .sql("SELECT h.id FROM legacy.hv h JOIN reports.events e ON h.id = e.id").dialect("spark")
-        .schema(struct(bigintField("id")));
-    if (defaultNamespace != null) {
-      parent.defaultNamespace(defaultNamespace);
-    }
-    provider.put("reports", "over_legacy", parent.build());
+  @Test
+  public void testNativeViewsLookUpRelationsUnderNoDefaultPathsAndRestoreThem() throws Exception {
+    provider.put("reports", "after_child",
+        sparkView("reports", "after_child",
+            "SELECT c.id, c.label_name, e.region FROM reports.child c JOIN reports.events e ON c.id = e.id",
+            struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
+    provider.put("reports", "no_default",
+        OpenHouseView.builder("reports", "no_default")
+            .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
+            .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
     Map<String, Set<List<List<String>>>> lookupPaths = new HashMap<>();
     PathRecordingCatalog catalog = new PathRecordingCatalog(provider, lookupPaths);
     ReaderExposingConverter converter = new ReaderExposingConverter(catalog);
     catalog.reader = converter.reader();
-    List<List<String>> nativePaths = Arrays.asList(Collections.singletonList("hive"), Collections.emptyList());
-    List<List<String>> legacyPaths =
-        Arrays.asList(Arrays.asList("hive", "default"), Collections.singletonList("hive"), Collections.emptyList());
+    Set<List<List<String>>> nativePaths =
+        Collections.singleton(Arrays.asList(Collections.singletonList("hive"), Collections.<String> emptyList()));
+    Set<List<List<String>>> ownPaths = Collections.singleton(Arrays.asList(Arrays.asList("hive", "default"),
+        Collections.singletonList("hive"), Collections.<String> emptyList()));
 
-    RelNode rel = converter.convertView("reports", "over_legacy");
-    assertEquals(scannedTables(rel), Arrays.asList("default.events", "reports.events"));
-    assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
-    assertEquals(lookupPaths.get("reports.events"), Collections.singleton(nativePaths), lookupPaths.toString());
-    assertEquals(lookupPaths.get("default.events"), Collections.singleton(legacyPaths), lookupPaths.toString());
+    RelNode parent = converter.convertView("reports", "after_child");
+    assertEquals(scannedTables(parent), Arrays.asList("lookup.labels", "reports.events", "tracking.events"));
+    for (String relation : Arrays.asList("reports.child", "reports.events", "tracking.events", "lookup.labels")) {
+      assertEquals(lookupPaths.get(relation), nativePaths, relation + " in " + lookupPaths);
+    }
+    assertOwnPathsRestored(converter, lookupPaths, ownPaths);
 
+    assertUnqualifiedRelation(
+        expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
+        "reports.no_default", "events");
+    assertOwnPathsRestored(converter, lookupPaths, ownPaths);
+  }
+
+  private static void assertOwnPathsRestored(HiveToRelConverter converter,
+      Map<String, Set<List<List<String>>>> lookupPaths, Set<List<List<String>>> ownPaths) {
     lookupPaths.clear();
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
-    assertEquals(lookupPaths.get("default.events"), Collections.singleton(legacyPaths), lookupPaths.toString());
+    assertEquals(lookupPaths.get("default.events"), ownPaths, lookupPaths.toString());
   }
 
   /** Exposes the converter's own cached catalog reader, the one its validator resolves names with. */

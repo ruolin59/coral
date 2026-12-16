@@ -67,8 +67,6 @@ public abstract class ToRelConverter {
   private final SqlRexConvertletTable convertletTable = getConvertletTable();
   private CalciteCatalogReader catalogReader;
   private RelBuilder relBuilder;
-  // Native view scopes currently held on the catalog reader by withNoDefaultDatabase; zero outside one.
-  private int nativeScopes;
 
   protected abstract SqlRexConvertletTable getConvertletTable();
 
@@ -202,10 +200,7 @@ public abstract class ToRelConverter {
     if (coralTable instanceof OpenHouseView) {
       return expandOpenHouseView((OpenHouseView) coralTable);
     }
-    // A Hive view reached from a native view resolves under the converter's own default database, as it does
-    // anywhere else; outside a native view this changes nothing.
-    return withoutViewDefaultDatabase(
-        () -> convertViewRoot(processView(dbName, tableName, Optional.of(coralTable)), tableName));
+    return convertViewRoot(processView(dbName, tableName, Optional.of(coralTable)), tableName);
   }
 
   private RelRoot convertViewRoot(SqlNode viewSqlNode, String tableName) {
@@ -392,31 +387,13 @@ public abstract class ToRelConverter {
    */
   protected final RelRoot withNoDefaultDatabase(Supplier<RelRoot> expansion) {
     String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
-    return withActiveSchemaPaths(ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of()),
-        expansion);
-  }
-
-  /**
-   * Runs {@code expansion} outside any native view's scope, with the converter's own paths ({@code hive.default}). It
-   * suspends only a scope that {@link #withNoDefaultDatabase} is currently holding and restores it afterwards; when
-   * no native view is being expanded it does nothing and does not touch the catalog reader, so a converter that
-   * supplies its own reader behaves as before.
-   */
-  private RelRoot withoutViewDefaultDatabase(Supplier<RelRoot> expansion) {
-    return nativeScopes == 0 ? expansion.get() : withActiveSchemaPaths(null, expansion);
-  }
-
-  private RelRoot withActiveSchemaPaths(List<List<String>> paths, Supplier<RelRoot> expansion) {
     MultiSchemaPathCalciteCatalogReader reader = (MultiSchemaPathCalciteCatalogReader) getCalciteCatalogReader();
     List<List<String>> previous = reader.activeSchemaPaths;
-    int previousScopes = nativeScopes;
-    reader.activeSchemaPaths = paths;
-    nativeScopes = paths == null ? 0 : previousScopes + 1;
+    reader.activeSchemaPaths = ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of());
     try {
       return expansion.get();
     } finally {
       reader.activeSchemaPaths = previous;
-      nativeScopes = previousScopes;
     }
   }
 }
