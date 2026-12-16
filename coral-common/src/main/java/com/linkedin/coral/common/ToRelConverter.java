@@ -171,9 +171,7 @@ public abstract class ToRelConverter {
     if (coralTable instanceof OpenHouseView) {
       return expandOpenHouseView((OpenHouseView) coralTable).rel;
     }
-    // Without a catalog this stays on the overridable two-argument processView.
-    return toRel(coralCatalog == null ? processView(hiveDbName, hiveViewName)
-        : processView(hiveDbName, hiveViewName, coralTable));
+    return toRel(processView(hiveDbName, hiveViewName, coralTable));
   }
 
   /**

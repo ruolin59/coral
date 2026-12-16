@@ -547,20 +547,6 @@ public class HiveToRelConverterTest {
     new HiveToRelConverter(localMetaStore).convertView("default", "table_localstore");
   }
 
-  @Test
-  public void testConvertViewUsesOverriddenProcessViewWithoutCatalog() {
-    Map<String, Map<String, List<String>>> localMetaStore =
-        ImmutableMap.of("default", ImmutableMap.of("table_localstore", ImmutableList.of("name|string")));
-    HiveToRelConverter converter = new HiveToRelConverter(localMetaStore) {
-      @Override
-      public SqlNode processView(String dbName, String tableName) {
-        return toSqlNode("SELECT * FROM " + dbName + "." + tableName);
-      }
-    };
-    assertEquals(relToHql(converter.convertView("default", "table_localstore")),
-        "SELECT *\n" + "FROM hive.default.table_localstore");
-  }
-
   /**
    * Hive's grammar has no WITH inside a subquery, so OpenHouse strict qualification over a nested WITH is checked on a
    * Calcite parse tree: an outer CTE is visible inside the nested WITH and the inner CTE inside its own body, but the
