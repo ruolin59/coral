@@ -174,7 +174,7 @@ public abstract class ToRelConverter {
     if (coralTable instanceof OpenHouseView) {
       return expandOpenHouseView((OpenHouseView) coralTable).rel;
     }
-    return toRel(processCoralTable(hiveDbName, hiveViewName, coralTable));
+    return toRel(processViewWithCoralCatalog(hiveDbName, hiveViewName, coralTable));
   }
 
   /**
@@ -205,7 +205,7 @@ public abstract class ToRelConverter {
     // A Hive view reached from a native view resolves under the converter's own default database, as it does
     // anywhere else; outside a native view this changes nothing.
     return withoutViewDefaultDatabase(
-        () -> convertViewRoot(processCoralTable(dbName, tableName, coralTable), tableName));
+        () -> convertViewRoot(processViewWithCoralCatalog(dbName, tableName, coralTable), tableName));
   }
 
   private RelRoot convertViewRoot(SqlNode viewSqlNode, String tableName) {
@@ -230,19 +230,12 @@ public abstract class ToRelConverter {
   @VisibleForTesting
   public SqlNode processView(String dbName, String tableName) {
     if (coralCatalog != null) {
-      return processViewWithCoralCatalog(dbName, tableName);
+      return processViewWithCoralCatalog(dbName, tableName, lookupCoralTable(dbName, tableName));
     } else if (msc != null) {
       return processViewWithMsc(dbName, tableName);
     } else {
       throw new RuntimeException("Cannot process view without catalog or msc: " + dbName + "." + tableName);
     }
-  }
-
-  /**
-   * Processes a table/view using CoralCatalog (supports Hive and Iceberg tables).
-   */
-  private SqlNode processViewWithCoralCatalog(String dbName, String tableName) {
-    return processCoralTable(dbName, tableName, lookupCoralTable(dbName, tableName));
   }
 
   /**
@@ -259,9 +252,9 @@ public abstract class ToRelConverter {
   }
 
   /**
-   * Creates the parse tree for an already looked up Hive or Iceberg table/view.
+   * Processes an already looked up table/view from the CoralCatalog (supports Hive and Iceberg tables).
    */
-  private SqlNode processCoralTable(String dbName, String tableName, CoralTable coralTable) {
+  private SqlNode processViewWithCoralCatalog(String dbName, String tableName, CoralTable coralTable) {
     String stringViewExpandedText;
     org.apache.hadoop.hive.metastore.api.Table table;
 
