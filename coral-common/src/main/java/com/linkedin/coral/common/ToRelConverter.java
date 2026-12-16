@@ -169,6 +169,9 @@ public abstract class ToRelConverter {
   public RelNode convertView(String hiveDbName, String hiveViewName) {
     CoralTable coralTable = coralCatalog == null ? null : lookupCoralTable(hiveDbName, hiveViewName);
     if (coralTable instanceof OpenHouseView) {
+      // OpenHouse views need a separate path from ordinary views: the view's dialect and default database are
+      // needed before its SqlNode is created, and the star shape read before validation and the stored schema are
+      // needed to publish its columns from the RelRoot before the RelNode is returned.
       return expandOpenHouseView((OpenHouseView) coralTable).rel;
     }
     return toRel(processView(hiveDbName, hiveViewName, Optional.ofNullable(coralTable)));
