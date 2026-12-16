@@ -158,8 +158,9 @@ public class HiveToRelConverter extends ToRelConverter {
    * Expands a Spark-authored native view through the existing parser, validator and converter. Every persistent
    * relation in its SQL must be written {@code db.name}: a one-part name is accepted only when it is a visible common
    * table expression, and is otherwise rejected (see {@link #requireQualifiedOpenHouseRelations}) rather than
-   * resolved against a default database. The visible outputs are published under the view's published names by
-   * position: the count must match, and a rename is added only when the names differ. Computed types are kept.
+   * resolved against a default database, so the view's recorded default database plays no part. The visible outputs
+   * are published under the view's published names by position: the count must match, and a rename is added only when
+   * the names differ. Computed types are kept.
    */
   @Override
   protected RelRoot expandOpenHouseView(OpenHouseView view) {
@@ -167,7 +168,7 @@ public class HiveToRelConverter extends ToRelConverter {
       throw new UnsupportedOperationException("The view " + view.name() + " is authored in the '" + view.getDialect()
           + "' dialect; only the " + SPARK_DIALECT + " dialect is supported (unsupported dialect)");
     }
-    return withViewDefaultDatabase(view.getDefaultDatabase(), () -> {
+    return withNoDefaultDatabase(() -> {
       // The guard reads the authored tree, before normalization derives types and so can fail on a one-part name.
       SqlNode authored = parseTreeBuilder.process(trimParenthesis(view.getSql()), null);
       requireQualifiedOpenHouseRelations(view.name(), authored);

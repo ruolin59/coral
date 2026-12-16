@@ -67,7 +67,7 @@ public abstract class ToRelConverter {
   private final SqlRexConvertletTable convertletTable = getConvertletTable();
   private CalciteCatalogReader catalogReader;
   private RelBuilder relBuilder;
-  // Native view scopes currently held on the catalog reader by withViewDefaultDatabase; zero outside one.
+  // Native view scopes currently held on the catalog reader by withNoDefaultDatabase; zero outside one.
   private int nativeScopes;
 
   protected abstract SqlRexConvertletTable getConvertletTable();
@@ -169,9 +169,9 @@ public abstract class ToRelConverter {
   public RelNode convertView(String hiveDbName, String hiveViewName) {
     CoralTable coralTable = coralCatalog == null ? null : lookupCoralTable(hiveDbName, hiveViewName);
     if (coralTable instanceof OpenHouseView) {
-      // OpenHouse views need a separate path from ordinary views: the view's dialect and default database are
-      // needed before its SqlNode is created, and the star shape read before validation and the stored schema are
-      // needed to publish its columns from the RelRoot before the RelNode is returned.
+      // OpenHouse views need a separate path from ordinary views: the view's dialect is needed before its SqlNode is
+      // created, and the star shape read before validation and the stored schema are needed to publish its columns
+      // from the RelRoot before the RelNode is returned.
       return expandOpenHouseView((OpenHouseView) coralTable).rel;
     }
     return toRel(processView(hiveDbName, hiveViewName, Optional.ofNullable(coralTable)));
@@ -341,7 +341,7 @@ public abstract class ToRelConverter {
    */
   static class MultiSchemaPathCalciteCatalogReader extends CalciteCatalogReader {
 
-    // Schema paths of the native view being expanded, or null outside one; see withViewDefaultDatabase.
+    // Schema paths of the native view being expanded, or null outside one; see withNoDefaultDatabase.
     private List<List<String>> activeSchemaPaths;
 
     public MultiSchemaPathCalciteCatalogReader(CalciteSchema rootSchema, List<List<String>> schemaPathList,
@@ -384,26 +384,21 @@ public abstract class ToRelConverter {
   }
 
   /**
-   * Runs {@code expansion} with unqualified relation names resolving in {@code defaultDatabase} ({@code [hive, db]}
-   * ahead of {@code [hive]} and the empty path) instead of the converter's {@code hive.default}. Without a default
-   * database only {@code [hive]} and the empty path remain, so an explicit {@code db.table} still resolves and an
-   * unqualified name does not fall back to another database. The paths in effect before the call are restored when
-   * the expansion returns or throws, so nested expansions restore their parent's paths. It sets state on the one
-   * cached catalog reader, so, like the rest of the converter, it is not thread-safe.
+   * Runs {@code expansion} with only {@code [hive]} and the empty path as schema paths instead of the converter's
+   * {@code hive.default}, so an explicit {@code db.table} still resolves and an unqualified name binds to no database,
+   * not even {@code default}. The paths in effect before the call are restored when the expansion returns or throws,
+   * so nested expansions restore their parent's paths. It sets state on the one cached catalog reader, so, like the
+   * rest of the converter, it is not thread-safe.
    */
-  protected final RelRoot withViewDefaultDatabase(Optional<String> defaultDatabase, Supplier<RelRoot> expansion) {
+  protected final RelRoot withNoDefaultDatabase(Supplier<RelRoot> expansion) {
     String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
-    return withActiveSchemaPaths(
-        defaultDatabase
-            .map(db -> ImmutableList.<List<String>> of(ImmutableList.of(root, db), ImmutableList.of(root),
-                ImmutableList.<String> of()))
-            .orElseGet(() -> ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of())),
+    return withActiveSchemaPaths(ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of()),
         expansion);
   }
 
   /**
    * Runs {@code expansion} outside any native view's scope, with the converter's own paths ({@code hive.default}). It
-   * suspends only a scope that {@link #withViewDefaultDatabase} is currently holding and restores it afterwards; when
+   * suspends only a scope that {@link #withNoDefaultDatabase} is currently holding and restores it afterwards; when
    * no native view is being expanded it does nothing and does not touch the catalog reader, so a converter that
    * supplies its own reader behaves as before.
    */
