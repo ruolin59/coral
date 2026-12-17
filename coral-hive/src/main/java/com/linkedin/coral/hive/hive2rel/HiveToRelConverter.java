@@ -22,7 +22,6 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.type.RelDataType;
-import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
@@ -192,20 +191,12 @@ public class HiveToRelConverter extends ToRelConverter {
   }
 
   /**
-   * Projects a view's sole {@code *} or {@code t.*} over one physical Iceberg table back to its stored columns after
-   * the table has gained columns, or returns null (so the caller reports the ordinary arity error) for any
-   * unsupported shape.
-   *
-   * <p>For example, if the view stored {@code (id, title, region)}, {@code region} is the table's trailing
-   * partition-source column, and the table has since become {@code (id, title, event_time, region)}, this keeps
-   * {@code id} and {@code title}, skips the added {@code event_time}, keeps {@code region}, and publishes them under
-   * the stored names with their current types. For an unpartitioned table, the columns added at the end are skipped.
-   *
-   * <p>It applies only when the converted query returns the table's full row, optionally through one plain filter,
-   * and the table's trailing columns are its partition sources (see
-   * {@link IcebergCalciteTableAdapter#partitionSourceSuffixWidth(RelDataType, RelDataTypeFactory)}). It assumes the
-   * stored columns are the table's leading columns followed by those partition sources; Coral cannot verify the
-   * table's history, so this is an assumption rather than something it proves.
+   * Projects a widened sole {@code *} or {@code t.*} back to the view's stored names and width, or returns null for any
+   * unsupported shape (the caller then reports the ordinary arity error). It keeps the leading columns plus the
+   * table's trailing partition-source columns, such as {@code datepartition} (only the leading columns for an
+   * unpartitioned table), and requires a full-width scan of one physical Iceberg table under at most an identity
+   * projection and one plain filter. It assumes the stored columns are those leading columns plus the partition
+   * sources; Coral cannot verify the table's history.
    */
   private RelNode projectDirectStar(DirectStar directStar, SqlNode validated, RelRoot root,
       List<String> publishedNames) {
