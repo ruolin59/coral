@@ -192,15 +192,20 @@ public class HiveToRelConverter extends ToRelConverter {
   }
 
   /**
-   * Publishes a widened sole {@code *} or {@code t.*} over one physical Iceberg table, or returns null when the
-   * original width cannot be proven (the caller then reports the ordinary arity error).
+   * Projects a view's sole {@code *} or {@code t.*} over one physical Iceberg table back to its stored columns after
+   * the table has gained columns, or returns null (so the caller reports the ordinary arity error) for any
+   * unsupported shape.
    *
-   * <p>The stored row is the first {@code N - k} columns of the current row followed by the {@code k} trailing
-   * partition-source columns; see
-   * {@link IcebergCalciteTableAdapter#partitionSourceSuffixWidth(RelDataType, RelDataTypeFactory)}. The converted
-   * plan must itself be the full row of the bound table: an identity projection over at most one plain filter over one
-   * scan of the validated relation, which the stock visible-column mapping alone does not show (a predicate sub-query
-   * adds a second scan). The selected columns keep their current types.
+   * <p>For example, if the view stored {@code (id, title, region)}, {@code region} is the table's trailing
+   * partition-source column, and the table has since become {@code (id, title, event_time, region)}, this keeps
+   * {@code id} and {@code title}, skips the added {@code event_time}, keeps {@code region}, and publishes them under
+   * the stored names with their current types. For an unpartitioned table, the columns added at the end are skipped.
+   *
+   * <p>It applies only when the converted query returns the table's full row, optionally through one plain filter,
+   * and the table's trailing columns are its partition sources (see
+   * {@link IcebergCalciteTableAdapter#partitionSourceSuffixWidth(RelDataType, RelDataTypeFactory)}). It assumes the
+   * stored columns are the table's leading columns followed by those partition sources; Coral cannot verify the
+   * table's history, so this is an assumption rather than something it proves.
    */
   private RelNode projectDirectStar(DirectStar directStar, SqlNode validated, RelRoot root,
       List<String> publishedNames) {
