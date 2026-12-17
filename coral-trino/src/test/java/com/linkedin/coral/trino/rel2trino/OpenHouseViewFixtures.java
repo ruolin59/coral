@@ -258,6 +258,14 @@ final class OpenHouseViewFixtures {
    * and {@code lookup.labels}. Persistent relations are qualified; only the visible CTE is one-part.
    */
   static FixtureCatalog standardProvider() {
+    return standardProvider(true);
+  }
+
+  /**
+   * {@link #standardProvider()}, or without {@code includeDefault} a catalog with no {@code default} namespace: neither
+   * {@code default.events} nor {@code default.child}.
+   */
+  static FixtureCatalog standardProvider(boolean includeDefault) {
     FixtureCatalog provider = new FixtureCatalog();
     provider.put("tracking", "events", icebergTable("tracking", "events", eventsSchema()));
     provider.put("lookup", "labels",
@@ -265,12 +273,14 @@ final class OpenHouseViewFixtures {
             new org.apache.iceberg.Schema(Types.NestedField.optional(1, "label_id", Types.LongType.get()),
                 Types.NestedField.optional(2, "name", Types.StringType.get()))));
     provider.put("reports", "events", icebergTable("reports", "events", eventsSchema()));
-    provider.put("default", "events", icebergTable("default", "events", eventsSchema()));
-    provider.put("default", "child",
-        icebergTable("default", "child",
-            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
-                Types.NestedField.optional(2, "label", Types.StringType.get()),
-                Types.NestedField.optional(3, "label_name", Types.StringType.get()))));
+    if (includeDefault) {
+      provider.put("default", "events", icebergTable("default", "events", eventsSchema()));
+      provider.put("default", "child",
+          icebergTable("default", "child",
+              new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                  Types.NestedField.optional(2, "label", Types.StringType.get()),
+                  Types.NestedField.optional(3, "label_name", Types.StringType.get()))));
+    }
 
     provider.put("reports", "root",
         sparkView("reports", "root",

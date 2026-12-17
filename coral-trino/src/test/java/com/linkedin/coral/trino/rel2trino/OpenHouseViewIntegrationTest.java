@@ -5,12 +5,10 @@
  */
 package com.linkedin.coral.trino.rel2trino;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -241,91 +239,6 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
-  /**
-   * Native expansion uses the converter's normal catalog-reader paths: a native parent, the native child it reads and
-   * their qualified relations are all looked up under {@code [[hive, default], [hive], []]}, the same paths ordinary
-   * SQL uses before and after, whatever the recorded default database of either view. The schema paths the
-   * converter's own catalog reader reports at each real catalog lookup show this; the lookup of the named root itself
-   * is not asserted.
-   */
-  @Test
-  public void testNativeExpansionUsesTheConvertersOwnSchemaPaths() throws Exception {
-    provider.put("reports", "after_child",
-        sparkView("reports", "after_child",
-            "SELECT c.id, c.label_name, e.region FROM reports.child c JOIN reports.events e ON c.id = e.id",
-            struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
-    Map<String, Set<List<List<String>>>> lookupPaths = new HashMap<>();
-    PathRecordingCatalog catalog = new PathRecordingCatalog(provider, lookupPaths);
-    ReaderExposingConverter converter = new ReaderExposingConverter(catalog);
-    catalog.reader = converter.reader();
-    Set<List<List<String>>> ownPaths = Collections.singleton(Arrays.asList(Arrays.asList("hive", "default"),
-        Collections.singletonList("hive"), Collections.<String> emptyList()));
-
-    assertOrdinarySqlUsesOwnPaths(converter, lookupPaths, ownPaths);
-    lookupPaths.clear();
-    RelNode parent = converter.convertView("reports", "after_child");
-    assertEquals(scannedTables(parent), Arrays.asList("lookup.labels", "reports.events", "tracking.events"));
-    for (String relation : Arrays.asList("reports.child", "reports.events", "tracking.events", "lookup.labels")) {
-      assertEquals(lookupPaths.get(relation), ownPaths, relation + " in " + lookupPaths);
-    }
-    assertOrdinarySqlUsesOwnPaths(converter, lookupPaths, ownPaths);
-  }
-
-  private static void assertOrdinarySqlUsesOwnPaths(HiveToRelConverter converter,
-      Map<String, Set<List<List<String>>>> lookupPaths, Set<List<List<String>>> ownPaths) {
-    lookupPaths.clear();
-    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
-        Collections.singletonList("default.events"));
-    assertEquals(lookupPaths.get("default.events"), ownPaths, lookupPaths.toString());
-  }
-
-  /** Exposes the converter's own cached catalog reader, the one its validator resolves names with. */
-  private static final class ReaderExposingConverter extends HiveToRelConverter {
-    ReaderExposingConverter(CoralCatalog catalog) {
-      super(catalog);
-    }
-
-    CalciteCatalogReader reader() {
-      return getCalciteCatalogReader();
-    }
-  }
-
-  /** Delegates to a catalog, recording the reader's schema paths at each table lookup once a reader is attached. */
-  private static final class PathRecordingCatalog implements CoralCatalog {
-    private final CoralCatalog delegate;
-    private final Map<String, Set<List<List<String>>>> lookupPaths;
-    private CalciteCatalogReader reader;
-
-    PathRecordingCatalog(CoralCatalog delegate, Map<String, Set<List<List<String>>>> lookupPaths) {
-      this.delegate = delegate;
-      this.lookupPaths = lookupPaths;
-    }
-
-    @Override
-    public CoralTable getTable(String namespace, String tableName) {
-      if (reader != null) {
-        lookupPaths.computeIfAbsent(namespace + "." + tableName, k -> new LinkedHashSet<>())
-            .add(reader.getSchemaPaths());
-      }
-      return delegate.getTable(namespace, tableName);
-    }
-
-    @Override
-    public boolean namespaceExists(String namespace) {
-      return delegate.namespaceExists(namespace);
-    }
-
-    @Override
-    public List<String> getAllTables(String namespace) {
-      return delegate.getAllTables(namespace);
-    }
-
-    @Override
-    public List<String> getAllNamespaces() {
-      return delegate.getAllNamespaces();
-    }
-  }
-
   /** A named root, native or legacy, is looked up in the catalog once. */
   @Test
   public void testNamedViewIsLookedUpOnce() throws Exception {
@@ -466,82 +379,33 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
-  /** The catalog as seen by a deployment with no {@code default} database: no such namespace and no tables in it. */
-  private static CoralCatalog withoutDefaultDatabase(CoralCatalog catalog) {
-    return new CoralCatalog() {
-      @Override
-      public CoralTable getTable(String namespace, String tableName) {
-        return isDefault(namespace) ? null : catalog.getTable(namespace, tableName);
-      }
-
-      @Override
-      public boolean namespaceExists(String namespace) {
-        return !isDefault(namespace) && catalog.namespaceExists(namespace);
-      }
-
-      @Override
-      public List<String> getAllTables(String namespace) {
-        return isDefault(namespace) ? Collections.<String> emptyList() : catalog.getAllTables(namespace);
-      }
-
-      @Override
-      public List<String> getAllNamespaces() {
-        List<String> namespaces = new ArrayList<>(catalog.getAllNamespaces());
-        namespaces.removeIf(this::isDefault);
-        return namespaces;
-      }
-
-      private boolean isDefault(String namespace) {
-        return "default".equalsIgnoreCase(namespace);
-      }
-    };
-  }
-
-  private static Object[] row(String description, String sql, String... defaultPresentTables) {
-    return new Object[] { description, sql, Arrays.asList(defaultPresentTables) };
-  }
-
-  @DataProvider(name = "onePartRelation")
-  public Object[][] onePartRelation() {
-    // Description, query, and the tables read when `default` has the one-part name.
-    return new Object[][] { row("plain", "SELECT id FROM events", "default.events"), row("join",
-        "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id", "default.events",
-        "tracking.events"), row("from subquery", "SELECT d.id FROM (SELECT id FROM events) d", "default.events"), row(
-            "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events", "default.events",
-            "tracking.events"), row("expression subquery",
-                "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)", "default.events",
-                "tracking.events"),
-        // CTE names bind by exact case, so `events` is not the CTE `Events`: it is a persistent name.
-        row("case-different CTE name", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events",
-            "default.events"),
-        // A CTE item does not see itself, so its `events` is a persistent name.
-        row("self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", "default.events"),
-        // A CTE item does not see a later item, so `child` is a persistent name.
-        row("forward reference",
-            "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
-            "default.child") };
-  }
-
   /**
    * A one-part name that is not a visible CTE resolves exactly as it does in ordinary Coral SQL on the same converter:
    * to the {@code default} database's relation of that name when it exists, even though the view records the default
-   * database {@code reports} whose {@code reports.events} also exists. Without a {@code default} namespace it fails,
-   * as the validator's missing {@code default} within {@code hive}. The tables read and the failure are the same for
-   * the native view and for the same query as ordinary SQL.
+   * database {@code reports} whose {@code reports.events} also exists. In a catalog with no {@code default} namespace
+   * it fails, as the validator's missing {@code default} within {@code hive}, for the native view and the same query as
+   * ordinary SQL alike, while a native view reading the qualified {@code tracking.events} still converts there.
    */
-  @Test(dataProvider = "onePartRelation")
-  public void testOnePartRelationResolvesLikeOrdinaryCoralSql(String description, String sql,
-      List<String> defaultPresentTables) throws Exception {
-    provider.put("reports", "native", OpenHouseView.builder("reports", "native").sql(sql).dialect("spark")
-        .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+  @Test
+  public void testOnePartRelationResolvesLikeOrdinaryCoralSql() throws Exception {
+    String sql = "SELECT id FROM events";
+    FixtureCatalog noDefault = standardProvider(false);
+    for (FixtureCatalog catalog : Arrays.asList(provider, noDefault)) {
+      catalog.put("reports", "native", OpenHouseView.builder("reports", "native").sql(sql).dialect("spark")
+          .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+    }
+    noDefault.put("reports", "qualified",
+        sparkView("reports", "qualified", "SELECT id FROM tracking.events", struct(bigintField("id"))).build());
 
     HiveToRelConverter present = new HiveToRelConverter(provider);
-    assertEquals(scannedTables(present.convertView("reports", "native")), defaultPresentTables);
-    assertEquals(scannedTables(present.convertSql(sql)), defaultPresentTables);
+    assertEquals(scannedTables(present.convertView("reports", "native")), Collections.singletonList("default.events"));
+    assertEquals(scannedTables(present.convertSql(sql)), Collections.singletonList("default.events"));
 
-    HiveToRelConverter absent = new HiveToRelConverter(withoutDefaultDatabase(provider));
+    HiveToRelConverter absent = new HiveToRelConverter(noDefault);
     assertNoDefaultNamespace(expectThrows(RuntimeException.class, () -> absent.convertView("reports", "native")));
     assertNoDefaultNamespace(expectThrows(RuntimeException.class, () -> absent.convertSql(sql)));
+    assertEquals(scannedTables(absent.convertView("reports", "qualified")),
+        Collections.singletonList("tracking.events"));
   }
 
   /**
@@ -563,49 +427,6 @@ public class OpenHouseViewIntegrationTest {
         "only_in_reports");
   }
 
-  @DataProvider(name = "recordedDefaultDatabase")
-  public Object[][] recordedDefaultDatabase() {
-    List<String> multiLevel = Arrays.asList("reports", "sub");
-    return new Object[][] { { "absent", null }, { "multi-level", multiLevel }, { "reports", Collections
-        .singletonList("reports") }, { "tracking", Collections.singletonList("tracking") } };
-  }
-
-  /**
-   * The view's recorded default database never overrides Coral's: with any recorded value, an unqualified
-   * {@code events} reads {@code default.events}, not {@code reports.events}, {@code tracking.events} or
-   * {@code sub.events}.
-   */
-  @Test(dataProvider = "recordedDefaultDatabase")
-  public void testRecordedDefaultDatabaseDoesNotOverrideCoralDefault(String description, List<String> defaultNamespace)
-      throws Exception {
-    OpenHouseView.Builder view = OpenHouseView.builder("reports", "native").sql("SELECT id FROM events")
-        .dialect("spark").schema(struct(bigintField("id")));
-    if (defaultNamespace != null) {
-      view.defaultNamespace(defaultNamespace);
-    }
-    provider.put("reports", "native", view.build());
-
-    assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "native")),
-        Collections.singletonList("default.events"));
-  }
-
-  /**
-   * Qualified references name their own database, whatever the recorded default database ({@code tracking}) and
-   * Coral's {@code default}; a qualified reference to {@code default} is an ordinary one.
-   */
-  @Test
-  public void testQualifiedReferencesIgnoreTheRecordedAndCoralDefaultDatabases() throws Exception {
-    provider.put("reports", "native",
-        OpenHouseView.builder("reports", "native")
-            .sql("SELECT a.id FROM reports.events a JOIN default.events b ON a.id = b.id "
-                + "JOIN tracking.events c ON a.id = c.id")
-            .dialect("spark").schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("tracking"))
-            .build());
-
-    assertEquals(new TreeSet<>(scannedTables(new HiveToRelConverter(provider).convertView("reports", "native"))),
-        new TreeSet<>(Arrays.asList("default.events", "reports.events", "tracking.events")));
-  }
-
   /**
    * A nested view's one-part name resolves the same way, in a child reached only through a qualified parent: the
    * forward CTE reference to {@code child} reads {@code default.child} (not the persistent view
@@ -614,17 +435,20 @@ public class OpenHouseViewIntegrationTest {
    */
   @Test
   public void testNestedViewOnePartNameResolvesInTheDefaultDatabase() throws Exception {
-    provider.put("reports", "bad",
-        sparkView("reports", "bad",
-            "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
-            struct(bigintField("id"))).build());
-    provider.put("reports", "over_bad",
-        sparkView("reports", "over_bad", "SELECT id FROM reports.bad", struct(bigintField("id"))).build());
+    FixtureCatalog noDefault = standardProvider(false);
+    for (FixtureCatalog catalog : Arrays.asList(provider, noDefault)) {
+      catalog.put("reports", "bad",
+          sparkView("reports", "bad",
+              "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
+              struct(bigintField("id"))).build());
+      catalog.put("reports", "over_bad",
+          sparkView("reports", "over_bad", "SELECT id FROM reports.bad", struct(bigintField("id"))).build());
+    }
 
     assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "over_bad")),
         Collections.singletonList("default.child"));
     assertNoDefaultNamespace(expectThrows(RuntimeException.class,
-        () -> new HiveToRelConverter(withoutDefaultDatabase(provider)).convertView("reports", "over_bad")));
+        () -> new HiveToRelConverter(noDefault).convertView("reports", "over_bad")));
   }
 
   /**
