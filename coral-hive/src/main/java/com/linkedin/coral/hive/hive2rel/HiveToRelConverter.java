@@ -148,13 +148,12 @@ public class HiveToRelConverter extends ToRelConverter {
   }
 
   /**
-   * Expands a Spark-authored native view through the existing parser, validator and converter, under a reader scope
-   * with no default database. Every persistent relation in its SQL must be written {@code db.name}: a one-part name
-   * resolves only to a visible common table expression, and otherwise fails to resolve rather than resolving against
-   * a default database, so the view's recorded default database plays no part. The failure may surface as a later
-   * error, such as a type-derivation error, with the validator's missing-object error only in its cause. The visible
-   * outputs are published under the view's published names by position: the count must match, and a rename is added
-   * only when the names differ. Computed types are kept.
+   * Expands a Spark-authored native view through the existing parser, validator and converter, with Coral's normal
+   * catalog-reader paths: a one-part name resolves to a visible common table expression or to the converter's
+   * {@code default} database, and fails to resolve if neither has it, with the validator's missing-object error
+   * possibly only in the cause of a later error such as a type-derivation error. The view's recorded default database
+   * plays no part. The visible outputs are published under the view's published names by position: the count must
+   * match, and a rename is added only when the names differ. Computed types are kept.
    */
   @Override
   protected RelRoot expandOpenHouseView(OpenHouseView view) {
@@ -162,32 +161,30 @@ public class HiveToRelConverter extends ToRelConverter {
       throw new UnsupportedOperationException("The view " + view.name() + " is authored in the '" + view.getDialect()
           + "' dialect; only the " + SPARK_DIALECT + " dialect is supported (unsupported dialect)");
     }
-    return withNoDefaultDatabase(() -> {
-      SqlNode query = toSqlNode(view.getSql(), null);
-      // Read before validation, which replaces the select list and the FROM item.
-      DirectStar directStar = DirectStar.of(query);
-      SqlNode validated = getSqlValidator().validate(query);
-      RelRoot root = getSqlToRelConverter().convertQuery(validated, false, true);
-      List<String> publishedNames = new ArrayList<>();
-      for (StructField field : view.getSchema().getFields()) {
-        publishedNames.add(field.getName());
+    SqlNode query = toSqlNode(view.getSql(), null);
+    // Read before validation, which replaces the select list and the FROM item.
+    DirectStar directStar = DirectStar.of(query);
+    SqlNode validated = getSqlValidator().validate(query);
+    RelRoot root = getSqlToRelConverter().convertQuery(validated, false, true);
+    List<String> publishedNames = new ArrayList<>();
+    for (StructField field : view.getSchema().getFields()) {
+      publishedNames.add(field.getName());
+    }
+    if (root.fields.size() > publishedNames.size() && directStar != null) {
+      RelNode widened = projectDirectStar(directStar, validated, root, publishedNames);
+      if (widened != null) {
+        return RelRoot.of(widened, root.kind);
       }
-      if (root.fields.size() > publishedNames.size() && directStar != null) {
-        RelNode widened = projectDirectStar(directStar, validated, root, publishedNames);
-        if (widened != null) {
-          return RelRoot.of(widened, root.kind);
-        }
-      }
-      if (root.fields.size() != publishedNames.size()) {
-        throw new IllegalStateException("The view " + view.name() + " outputs " + root.fields.size()
-            + " columns but its stored schema has " + publishedNames.size());
-      }
-      RelNode rel = root.project();
-      if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
-        rel = RelOptUtil.createRename(root.project(true), publishedNames);
-      }
-      return RelRoot.of(rel, root.kind);
-    });
+    }
+    if (root.fields.size() != publishedNames.size()) {
+      throw new IllegalStateException("The view " + view.name() + " outputs " + root.fields.size()
+          + " columns but its stored schema has " + publishedNames.size());
+    }
+    RelNode rel = root.project();
+    if (!rel.getRowType().getFieldNames().equals(publishedNames)) {
+      rel = RelOptUtil.createRename(root.project(true), publishedNames);
+    }
+    return RelRoot.of(rel, root.kind);
   }
 
   /**

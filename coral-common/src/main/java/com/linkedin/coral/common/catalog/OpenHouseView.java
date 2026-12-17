@@ -27,11 +27,12 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * metadata consistency across repeated reads and the lifecycle of its resources; Coral reads a view's definition when
  * it expands it and keeps nothing.
  *
- * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, two-part ({@code db.name}) persistent
- * relation names, and acyclic view chains. A one-part name resolves only to a visible common table expression;
- * any other one-part relation is not resolved against {@link #getDefaultDatabase() the recorded default database},
- * which Coral keeps as metadata but does not use to resolve names, and fails to resolve (the failure may surface as
- * a later error, such as a type-derivation error, with the validator's missing-object error only in its cause).
+ * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, two-part ({@code db.name}) relation
+ * names, and acyclic view chains. A one-part name resolves as it does anywhere else in Coral: to a visible common
+ * table expression, otherwise to the converter's {@code default} database, and it fails to resolve if neither has it
+ * (the failure may surface as a later error, such as a type-derivation error, with the validator's missing-object
+ * error only in its cause). {@link #getDefaultDatabase() The recorded default database} is kept as metadata but is
+ * not used to resolve names.
  * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
  * not yet supported.
  * Results are published by position under stored names; arity must match and computed types are retained.
@@ -116,8 +117,7 @@ public final class OpenHouseView implements CoralTable {
 
   /**
    * Returns the recorded default namespace when it names exactly one database, otherwise empty (no owner or
-   * {@code default} database is substituted). Persistent relations in the SQL must be qualified, so Coral does not
-   * use this to resolve names.
+   * {@code default} database is substituted). Coral does not use this to resolve names.
    */
   public Optional<String> getDefaultDatabase() {
     if (defaultNamespace != null && defaultNamespace.size() == 1 && !defaultNamespace.get(0).isEmpty()) {

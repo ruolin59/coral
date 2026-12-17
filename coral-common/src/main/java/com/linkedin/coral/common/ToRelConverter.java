@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
-import java.util.function.Supplier;
 
 import javax.annotation.Nonnull;
 
@@ -336,18 +335,10 @@ public abstract class ToRelConverter {
    */
   static class MultiSchemaPathCalciteCatalogReader extends CalciteCatalogReader {
 
-    // Schema paths of the native view being expanded, or null outside one; see withNoDefaultDatabase.
-    private List<List<String>> activeSchemaPaths;
-
     public MultiSchemaPathCalciteCatalogReader(CalciteSchema rootSchema, List<List<String>> schemaPathList,
         RelDataTypeFactory typeFactory, CalciteConnectionConfig config) {
       super(rootSchema, SqlNameMatchers.withCaseSensitive(config != null && config.caseSensitive()),
           Util.immutableCopy(schemaPathList), typeFactory, config);
-    }
-
-    @Override
-    public List<List<String>> getSchemaPaths() {
-      return activeSchemaPaths != null ? activeSchemaPaths : super.getSchemaPaths();
     }
   }
 
@@ -376,24 +367,5 @@ public abstract class ToRelConverter {
           getRelBuilder().getTypeFactory(), connectionConfig);
     }
     return catalogReader;
-  }
-
-  /**
-   * Runs {@code expansion} with only {@code [hive]} and the empty path as schema paths instead of the converter's
-   * {@code hive.default}, so an explicit {@code db.table} still resolves and an unqualified name binds to no database,
-   * not even {@code default}. The paths in effect before the call are restored when the expansion returns or throws,
-   * so nested expansions restore their parent's paths. It sets state on the one cached catalog reader, so, like the
-   * rest of the converter, it is not thread-safe.
-   */
-  protected final RelRoot withNoDefaultDatabase(Supplier<RelRoot> expansion) {
-    String root = coralCatalog != null ? CoralRootSchema.ROOT_SCHEMA : HiveSchema.ROOT_SCHEMA;
-    MultiSchemaPathCalciteCatalogReader reader = (MultiSchemaPathCalciteCatalogReader) getCalciteCatalogReader();
-    List<List<String>> previous = reader.activeSchemaPaths;
-    reader.activeSchemaPaths = ImmutableList.<List<String>> of(ImmutableList.of(root), ImmutableList.<String> of());
-    try {
-      return expansion.get();
-    } finally {
-      reader.activeSchemaPaths = previous;
-    }
   }
 }

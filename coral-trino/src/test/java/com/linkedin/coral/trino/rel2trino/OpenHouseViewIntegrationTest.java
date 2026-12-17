@@ -241,44 +241,36 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * A native view and the native child it reads look up their relations under the fixed no-default schema paths
-   * {@code [[hive], []]}, whatever the recorded default database of either, and the converter's own paths
-   * ({@code [[hive, default], [hive], []]}) are back in effect afterwards, both after a successful expansion and after
-   * one rejected for an unqualified relation. The schema paths the converter's own catalog reader reports at each real
-   * catalog lookup show the scopes; the lookup of the named root itself precedes its scope and is not asserted.
+   * Native expansion uses the converter's normal catalog-reader paths: a native parent, the native child it reads and
+   * their qualified relations are all looked up under {@code [[hive, default], [hive], []]}, the same paths ordinary
+   * SQL uses before and after, whatever the recorded default database of either view. The schema paths the
+   * converter's own catalog reader reports at each real catalog lookup show this; the lookup of the named root itself
+   * is not asserted.
    */
   @Test
-  public void testNativeViewsLookUpRelationsUnderNoDefaultPathsAndRestoreThem() throws Exception {
+  public void testNativeExpansionUsesTheConvertersOwnSchemaPaths() throws Exception {
     provider.put("reports", "after_child",
         sparkView("reports", "after_child",
             "SELECT c.id, c.label_name, e.region FROM reports.child c JOIN reports.events e ON c.id = e.id",
             struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
-    provider.put("reports", "no_default",
-        OpenHouseView.builder("reports", "no_default")
-            .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
-            .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
     Map<String, Set<List<List<String>>>> lookupPaths = new HashMap<>();
     PathRecordingCatalog catalog = new PathRecordingCatalog(provider, lookupPaths);
     ReaderExposingConverter converter = new ReaderExposingConverter(catalog);
     catalog.reader = converter.reader();
-    Set<List<List<String>>> nativePaths =
-        Collections.singleton(Arrays.asList(Collections.singletonList("hive"), Collections.<String> emptyList()));
     Set<List<List<String>>> ownPaths = Collections.singleton(Arrays.asList(Arrays.asList("hive", "default"),
         Collections.singletonList("hive"), Collections.<String> emptyList()));
 
+    assertOrdinarySqlUsesOwnPaths(converter, lookupPaths, ownPaths);
+    lookupPaths.clear();
     RelNode parent = converter.convertView("reports", "after_child");
     assertEquals(scannedTables(parent), Arrays.asList("lookup.labels", "reports.events", "tracking.events"));
     for (String relation : Arrays.asList("reports.child", "reports.events", "tracking.events", "lookup.labels")) {
-      assertEquals(lookupPaths.get(relation), nativePaths, relation + " in " + lookupPaths);
+      assertEquals(lookupPaths.get(relation), ownPaths, relation + " in " + lookupPaths);
     }
-    assertOwnPathsRestored(converter, lookupPaths, ownPaths);
-
-    assertRelationNotFound(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
-        "events");
-    assertOwnPathsRestored(converter, lookupPaths, ownPaths);
+    assertOrdinarySqlUsesOwnPaths(converter, lookupPaths, ownPaths);
   }
 
-  private static void assertOwnPathsRestored(HiveToRelConverter converter,
+  private static void assertOrdinarySqlUsesOwnPaths(HiveToRelConverter converter,
       Map<String, Set<List<List<String>>>> lookupPaths, Set<List<List<String>>> ownPaths) {
     lookupPaths.clear();
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
@@ -408,7 +400,7 @@ public class OpenHouseViewIntegrationTest {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // One-part names resolve only to visible CTEs
+  // One-part names: visible CTEs, then Coral's normal default database
   // ---------------------------------------------------------------------------------------------
 
   /** The missing-object failure for {@code relation}, as thrown or as a cause of a nested expansion's failure. */
@@ -446,37 +438,10 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * {@code tags[0]} over the unqualified {@code tagged}, in a view with no recorded default database, fails, with the
-   * missing object kept in the failure's cause chain even though array type derivation fails first; Hive's
-   * {@code default.tagged} of the same shape exists but is not read. The same array expression over
-   * {@code tracking.tagged} converts, indexing to a string.
-   */
-  @Test
-  public void testUnqualifiedRelationUnderArrayIndexFailsWithMissingObject() throws Exception {
-    putTaggedTable();
-    provider.put("default", "tagged",
-        icebergTable("default", "tagged",
-            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
-                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
-    provider.put("reports", "indexed", OpenHouseView.builder("reports", "indexed")
-        .sql("SELECT tags[0] AS tag FROM tracking.tagged").dialect("spark").schema(struct(stringField("tag"))).build());
-    provider.put("reports", "indexed_unqualified", OpenHouseView.builder("reports", "indexed_unqualified")
-        .sql("SELECT tags[0] AS tag FROM tagged").dialect("spark").schema(struct(stringField("tag"))).build());
-
-    Resolution indexed = resolve(provider, "reports", "indexed");
-    assertEquals(scannedTables(indexed.rel), Collections.singletonList("tracking.tagged"));
-    assertEquals(indexed.rel.getRowType().getFieldNames(), Collections.singletonList("tag"));
-    assertEquals(relTypes(indexed.rel), Collections.singletonList(SqlTypeName.VARCHAR));
-    assertEquals(trinoTableNames(indexed.trino), Collections.singletonList("tracking.tagged"), indexed.trinoSql);
-
-    assertRelationNotFound(expectThrows(RuntimeException.class,
-        () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")), "tagged");
-  }
-
-  /**
    * One-part names that match an earlier visible CTE exactly, including its mixed case {@code Events}, bind to it in
-   * later CTE items, a FROM subquery, both set-operation arms and an expression subquery; only the qualified
-   * {@code tracking.events} is read, never the decoy {@code reports.events} in the recorded default database.
+   * later CTE items, a FROM subquery, both set-operation arms and an expression subquery, ahead of Coral's
+   * {@code default} database: only the qualified {@code tracking.events} is read, never the decoys
+   * {@code default.events} or {@code reports.events} (the recorded default database).
    */
   @Test
   public void testVisibleCteNamesResolveInNestedQueriesAndExpressions() throws Exception {
@@ -492,13 +457,128 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
+  /** The catalog as seen by a deployment with no {@code default} database: nothing is found there. */
+  private static CoralCatalog withoutDefaultDatabase(CoralCatalog catalog) {
+    return new CoralCatalog() {
+      @Override
+      public CoralTable getTable(String namespace, String tableName) {
+        return "default".equalsIgnoreCase(namespace) ? null : catalog.getTable(namespace, tableName);
+      }
+
+      @Override
+      public boolean namespaceExists(String namespace) {
+        return catalog.namespaceExists(namespace);
+      }
+
+      @Override
+      public List<String> getAllTables(String namespace) {
+        return catalog.getAllTables(namespace);
+      }
+
+      @Override
+      public List<String> getAllNamespaces() {
+        return catalog.getAllNamespaces();
+      }
+    };
+  }
+
+  @DataProvider(name = "onePartRelation")
+  public Object[][] onePartRelation() {
+    return new Object[][] {
+        // Query, the tables read when `default` has the one-part name, and the name reported missing when it does not.
+        { "plain", "SELECT id FROM events", Arrays.asList(
+            "default.events"), "events" }, { "join", "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id", Arrays
+                .asList("default.events",
+                    "tracking.events"), "events" }, { "from subquery", "SELECT d.id FROM (SELECT id FROM events) d", Arrays
+                        .asList(
+                            "default.events"), "events" }, { "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events", Arrays
+                                .asList("default.events",
+                                    "tracking.events"), "events" }, { "expression subquery", "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)", Arrays
+                                        .asList("default.events", "tracking.events"), "events" },
+        // CTE names bind by exact case, so `events` is not the CTE `Events`: it is a persistent name.
+        { "case-different CTE name", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events", Arrays
+            .asList("default.events"), "events" },
+        // A CTE item does not see itself, so its `events` is a persistent name.
+        { "self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", Arrays
+            .asList("default.events"), "events" },
+        // A CTE item does not see a later item, so `child` is a persistent name.
+        { "forward reference", "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a", Arrays
+            .asList("default.child"), "child" } };
+  }
+
   /**
-   * A CTE item does not see a later item: in the child {@code reports.bad}, reached only through a qualified parent,
-   * the forward reference to {@code child} fails as a missing object although the persistent view
-   * {@code reports.child} exists, and the parent's failure carries it.
+   * A one-part name that is not a visible CTE resolves exactly as it does in ordinary Coral SQL on the same converter:
+   * to the {@code default} database's relation of that name when it exists, even though the view records the default
+   * database {@code reports} whose {@code reports.events} also exists, and otherwise it fails as a missing object.
+   * The tables read and the failure are the same for the native view and for the same query as ordinary SQL.
+   */
+  @Test(dataProvider = "onePartRelation")
+  public void testOnePartRelationResolvesLikeOrdinaryCoralSql(String description, String sql,
+      List<String> defaultPresentTables, String missing) throws Exception {
+    provider.put("reports", "native", OpenHouseView.builder("reports", "native").sql(sql).dialect("spark")
+        .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+
+    HiveToRelConverter present = new HiveToRelConverter(provider);
+    assertEquals(scannedTables(present.convertView("reports", "native")), defaultPresentTables);
+    assertEquals(scannedTables(present.convertSql(sql)), defaultPresentTables);
+
+    HiveToRelConverter absent = new HiveToRelConverter(withoutDefaultDatabase(provider));
+    assertRelationNotFound(expectThrows(RuntimeException.class, () -> absent.convertView("reports", "native")),
+        missing);
+    assertRelationNotFound(expectThrows(RuntimeException.class, () -> absent.convertSql(sql)), missing);
+  }
+
+  @DataProvider(name = "recordedDefaultDatabase")
+  public Object[][] recordedDefaultDatabase() {
+    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports",
+        "sub") }, { "reports", Collections
+            .singletonList("reports") }, { "tracking", Collections.singletonList("tracking") } };
+  }
+
+  /**
+   * The view's recorded default database never overrides Coral's: with any recorded value, an unqualified
+   * {@code events} reads {@code default.events}, not {@code reports.events}, {@code tracking.events} or
+   * {@code sub.events}.
+   */
+  @Test(dataProvider = "recordedDefaultDatabase")
+  public void testRecordedDefaultDatabaseDoesNotOverrideCoralDefault(String description, List<String> defaultNamespace)
+      throws Exception {
+    OpenHouseView.Builder view = OpenHouseView.builder("reports", "native").sql("SELECT id FROM events")
+        .dialect("spark").schema(struct(bigintField("id")));
+    if (defaultNamespace != null) {
+      view.defaultNamespace(defaultNamespace);
+    }
+    provider.put("reports", "native", view.build());
+
+    assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "native")),
+        Collections.singletonList("default.events"));
+  }
+
+  /**
+   * Qualified references name their own database, whatever the recorded default database ({@code tracking}) and
+   * Coral's {@code default}; a qualified reference to {@code default} is an ordinary one.
    */
   @Test
-  public void testForwardCteReferenceInNestedViewFails() throws Exception {
+  public void testQualifiedReferencesIgnoreTheRecordedAndCoralDefaultDatabases() throws Exception {
+    provider.put("reports", "native",
+        OpenHouseView.builder("reports", "native")
+            .sql("SELECT a.id FROM reports.events a JOIN default.events b ON a.id = b.id "
+                + "JOIN tracking.events c ON a.id = c.id")
+            .dialect("spark").schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("tracking"))
+            .build());
+
+    assertEquals(new TreeSet<>(scannedTables(new HiveToRelConverter(provider).convertView("reports", "native"))),
+        new TreeSet<>(Arrays.asList("default.events", "reports.events", "tracking.events")));
+  }
+
+  /**
+   * A nested view's one-part name resolves the same way, in a child reached only through a qualified parent: the
+   * forward CTE reference to {@code child} reads {@code default.child} (not the persistent view
+   * {@code reports.child}) when {@code default} has it, and otherwise the parent's failure carries the missing
+   * {@code child}.
+   */
+  @Test
+  public void testNestedViewOnePartNameResolvesInTheDefaultDatabase() throws Exception {
     provider.put("reports", "bad",
         sparkView("reports", "bad",
             "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
@@ -506,9 +586,43 @@ public class OpenHouseViewIntegrationTest {
     provider.put("reports", "over_bad",
         sparkView("reports", "over_bad", "SELECT id FROM reports.bad", struct(bigintField("id"))).build());
 
+    assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "over_bad")),
+        Collections.singletonList("default.child"));
     assertRelationNotFound(
-        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "over_bad")),
+        expectThrows(RuntimeException.class,
+            () -> new HiveToRelConverter(withoutDefaultDatabase(provider)).convertView("reports", "over_bad")),
         "child");
+  }
+
+  /**
+   * An array expression over an unqualified table: with {@code default.tagged} present it reads that table; with no
+   * {@code default} table it fails during array type derivation, with the missing object only in the failure's
+   * cause chain (the known type-derivation limitation, unchanged here). The same expression over
+   * {@code tracking.tagged} converts, indexing to a string.
+   */
+  @Test
+  public void testArrayIndexOverUnqualifiedTable() throws Exception {
+    putTaggedTable();
+    provider.put("reports", "indexed", OpenHouseView.builder("reports", "indexed")
+        .sql("SELECT tags[0] AS tag FROM tracking.tagged").dialect("spark").schema(struct(stringField("tag"))).build());
+    provider.put("reports", "indexed_unqualified", OpenHouseView.builder("reports", "indexed_unqualified")
+        .sql("SELECT tags[0] AS tag FROM tagged").dialect("spark").schema(struct(stringField("tag"))).build());
+
+    Resolution indexed = resolve(provider, "reports", "indexed");
+    assertEquals(scannedTables(indexed.rel), Collections.singletonList("tracking.tagged"));
+    assertEquals(indexed.rel.getRowType().getFieldNames(), Collections.singletonList("tag"));
+    assertEquals(relTypes(indexed.rel), Collections.singletonList(SqlTypeName.VARCHAR));
+    assertEquals(trinoTableNames(indexed.trino), Collections.singletonList("tracking.tagged"), indexed.trinoSql);
+
+    assertRelationNotFound(expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")), "tagged");
+
+    provider.put("default", "tagged",
+        icebergTable("default", "tagged",
+            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
+    assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")),
+        Collections.singletonList("default.tagged"));
   }
 
   // ---------------------------------------------------------------------------------------------
