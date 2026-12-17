@@ -52,9 +52,9 @@ public class IcebergCalciteTableAdapterTest {
   @Test
   public void testPartitionSourceSnapshotRejectsNestedSources() {
     Schema nested = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()), Types.NestedField.optional(2,
-        "details", Types.StructType.of(Types.NestedField.optional(3, "region", Types.StringType.get()))));
-    TableMetadata nestedMetadata =
-        metadata(nested, PartitionSpec.builderFor(nested).identity("details.region").build(), Collections.emptyMap());
+        "details", Types.StructType.of(Types.NestedField.optional(3, "datepartition", Types.StringType.get()))));
+    TableMetadata nestedMetadata = metadata(nested,
+        PartitionSpec.builderFor(nested).identity("details.datepartition").build(), Collections.emptyMap());
     BaseTable nestedTable = new BaseTable(new InMemoryTableOperations(nestedMetadata), "tracking.nested");
     assertEquals(new IcebergTable(nestedTable).partitionSourceSnapshot().get().partitionSourceSuffixWidth(),
         OptionalInt.empty());

@@ -549,10 +549,10 @@ public class OpenHouseViewIntegrationTest {
    * A sole {@code T.*} (ordinary alias, case-different qualifier, scalar filter) over the qualified
    * {@code tracking.parted}, in a view whose recorded default database is not its own, keeps its stored output after a
    * column is added just before the
-   * partition-source suffix. {@code tracking.parted(id, event_time, region_key)} is partitioned by
-   * {@code bucket(region_key, 8)}, {@code truncate(region_key, 4)} and {@code day(event_time)}: two distinct sources
+   * partition-source suffix. {@code tracking.parted(id, event_time, datepartition)} is partitioned by
+   * {@code bucket(datepartition, 8)}, {@code truncate(datepartition, 4)} and {@code day(event_time)}: two distinct sources
    * listed in the reverse of their schema order, with partition field names unlike the sources, and stored aliases
-   * unlike either. The stored names bind to {@code id}, {@code event_time} and {@code region_key} (never
+   * unlike either. The stored names bind to {@code id}, {@code event_time} and {@code datepartition} (never
    * {@code new_data}) with their current types; the scan stays full width and the filter stays, in the plan and in
    * the parsed Trino SQL, and the same-plan Avro matches the named Avro. The physical {@code id} is a required long
    * while its stored declaration {@code key} is an optional string: the current type is published, never the stored
@@ -566,10 +566,10 @@ public class OpenHouseViewIntegrationTest {
         org.apache.iceberg.types.Types.NestedField.required(1, "id", org.apache.iceberg.types.Types.LongType.get()),
         org.apache.iceberg.types.Types.NestedField.optional(2, "event_time",
             org.apache.iceberg.types.Types.TimestampType.withZone()),
-        org.apache.iceberg.types.Types.NestedField.optional(3, "region_key",
+        org.apache.iceberg.types.Types.NestedField.optional(3, "datepartition",
             org.apache.iceberg.types.Types.StringType.get()));
-    PartitionSpec spec =
-        PartitionSpec.builderFor(schema).bucket("region_key", 8).truncate("region_key", 4).day("event_time").build();
+    PartitionSpec spec = PartitionSpec.builderFor(schema).bucket("datepartition", 8).truncate("datepartition", 4)
+        .day("event_time").build();
     List<Integer> specSources = new java.util.ArrayList<>();
     for (org.apache.iceberg.PartitionField partitionField : spec.fields()) {
       specSources.add(partitionField.sourceId());
@@ -577,16 +577,15 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(specSources, Arrays.asList(3, 3, 2), "Fixture: spec sources in reverse schema order");
     org.apache.iceberg.Table parted = putTable("tracking", "parted", schema, spec);
     // The stored declaration of the required physical id is an optional string.
-    StructType stored = struct(stringField("key"), timestampField("day"), stringField("region"));
+    StructType stored = struct(stringField("key"), timestampField("day"), stringField("dp"));
     provider.put("reports", "parted_star",
         OpenHouseView.builder("reports", "parted_star").sql("SELECT T.* FROM tracking.parted t WHERE t.id > 0")
             .dialect("spark").schema(stored).defaultNamespace(Collections.singletonList("tracking")).build());
     provider.put("reports", "parted_explicit",
-        sparkView("reports", "parted_explicit", "SELECT id, event_time, region_key FROM tracking.parted", stored)
+        sparkView("reports", "parted_explicit", "SELECT id, event_time, datepartition FROM tracking.parted", stored)
             .build());
-    provider.put("reports", "parted_parent",
-        sparkView("reports", "parted_parent", "SELECT c.region, c.key FROM reports.parted_star c",
-            struct(stringField("region"), bigintField("key"))).build());
+    provider.put("reports", "parted_parent", sparkView("reports", "parted_parent",
+        "SELECT c.dp, c.key FROM reports.parted_star c", struct(stringField("dp"), bigintField("key"))).build());
     Schema micros = org.apache.avro.LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
 
     for (int generation = 0; generation < 2; generation++) {
@@ -594,31 +593,31 @@ public class OpenHouseViewIntegrationTest {
         parted.updateSchema().addColumn("new_data", org.apache.iceberg.types.Types.StringType.get())
             .moveBefore("new_data", "event_time").commit();
       }
-      String scanRow = generation == 0 ? "tracking.parted[id, event_time, region_key]"
-          : "tracking.parted[id, new_data, event_time, region_key]";
+      String scanRow = generation == 0 ? "tracking.parted[id, event_time, datepartition]"
+          : "tracking.parted[id, new_data, event_time, datepartition]";
       for (String view : generation == 0 ? Collections.singletonList("parted_star")
           : Arrays.asList("parted_star", "parted_explicit")) {
         Resolution resolution = resolve(provider, "reports", view);
         String context = view + " generation " + generation + "\n" + resolution.trinoSql;
         boolean filtered = view.equals("parted_star");
-        assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList("key", "day", "region"), context);
+        assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList("key", "day", "dp"), context);
         assertEquals(relTypes(resolution.rel),
             Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.TIMESTAMP, SqlTypeName.VARCHAR), context);
         assertEquals(relNullability(resolution.rel), Arrays.asList(true, true, true), context);
         assertEquals(outputOrigins(resolution.rel), Arrays.asList(origins("tracking.parted.id"),
-            origins("tracking.parted.event_time"), origins("tracking.parted.region_key")), context);
+            origins("tracking.parted.event_time"), origins("tracking.parted.datepartition")), context);
         assertEquals(scanRows(resolution.rel), Collections.singletonList(scanRow), context);
         assertEquals(filterConjuncts(resolution.rel),
             filtered ? Collections.singletonList("[tracking.parted.id] > 0") : Collections.emptyList(), context);
         assertEquals(trinoSingleTableOutputs(resolution.trino, provider), Arrays.asList("key=tracking.parted.id",
-            "day=tracking.parted.event_time", "region=tracking.parted.region_key"), context);
+            "day=tracking.parted.event_time", "dp=tracking.parted.datepartition"), context);
         assertEquals(trinoSingleTableWhere(resolution.trino, provider),
             filtered ? Collections.singletonList("tracking.parted.id > 0") : Collections.emptyList(), context);
         Map<String, Schema> expected = new LinkedHashMap<>();
         expected.put("key", Schema.create(Schema.Type.LONG));
         expected.put("day", optional(micros));
-        expected.put("region", optional(Schema.Type.STRING));
-        assertEquals(avroFieldNames(resolution.avro), Arrays.asList("key", "day", "region"), context);
+        expected.put("dp", optional(Schema.Type.STRING));
+        assertEquals(avroFieldNames(resolution.avro), Arrays.asList("key", "day", "dp"), context);
         assertEquals(avroFieldSchemas(resolution.avro), expected, context);
         assertSameAvroFieldLists(resolution.avro,
             ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
@@ -626,21 +625,21 @@ public class OpenHouseViewIntegrationTest {
     }
     Resolution parent = resolve(provider, "reports", "parted_parent");
     String context = "parted_parent after addition\n" + parent.trinoSql;
-    assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("region", "key"), context);
+    assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("dp", "key"), context);
     assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT), context);
     assertEquals(relNullability(parent.rel), Arrays.asList(true, true), context);
     assertEquals(outputOrigins(parent.rel),
-        Arrays.asList(origins("tracking.parted.region_key"), origins("tracking.parted.id")), context);
+        Arrays.asList(origins("tracking.parted.datepartition"), origins("tracking.parted.id")), context);
     assertEquals(scanRows(parent.rel),
-        Collections.singletonList("tracking.parted[id, new_data, event_time, region_key]"), context);
+        Collections.singletonList("tracking.parted[id, new_data, event_time, datepartition]"), context);
     assertEquals(trinoSingleTableOutputs(parent.trino, provider),
-        Arrays.asList("region=tracking.parted.region_key", "key=tracking.parted.id"), context);
+        Arrays.asList("dp=tracking.parted.datepartition", "key=tracking.parted.id"), context);
     assertEquals(trinoSingleTableWhere(parent.trino, provider), Collections.singletonList("tracking.parted.id > 0"),
         context);
     Map<String, Schema> expected = new LinkedHashMap<>();
-    expected.put("region", optional(Schema.Type.STRING));
+    expected.put("dp", optional(Schema.Type.STRING));
     expected.put("key", Schema.create(Schema.Type.LONG));
-    assertEquals(avroFieldNames(parent.avro), Arrays.asList("region", "key"), context);
+    assertEquals(avroFieldNames(parent.avro), Arrays.asList("dp", "key"), context);
     assertEquals(avroFieldSchemas(parent.avro), expected, context);
     assertSameAvroFieldLists(parent.avro,
         ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "parted_parent"));
