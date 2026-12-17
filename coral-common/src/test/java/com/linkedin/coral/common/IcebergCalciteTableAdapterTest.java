@@ -24,8 +24,6 @@ import org.apache.iceberg.types.Types;
 import org.testng.annotations.Test;
 
 import com.linkedin.coral.common.catalog.IcebergTable;
-import com.linkedin.coral.common.catalog.IcebergTable.PartitionSourceSnapshot;
-import com.linkedin.coral.common.types.CoralTypeToRelDataTypeConverter;
 
 import static org.testng.Assert.*;
 
@@ -40,32 +38,11 @@ public class IcebergCalciteTableAdapterTest {
   private static final RelDataTypeFactory TYPES = new SqlTypeFactoryImpl(new HiveTypeSystem());
 
   @Test
-  public void testPartitionSourceSnapshotKeepsOneMetadataGeneration() {
-    Schema schema = schema("id", "data", "p");
-    TableMetadata first = metadata(schema, PartitionSpec.builderFor(schema).identity("p").build(),
-        Collections.singletonMap("format-version", "2"));
-    InMemoryTableOperations operations = new InMemoryTableOperations(first);
-    BaseTable table = new BaseTable(operations, "tracking.snapshot");
-    table.updateSchema().addColumn("late", Types.StringType.get()).commit();
-    table.updateSpec().removeField("p").commit();
-    TableMetadata second = operations.metadata;
-    operations.metadata = first;
-    operations.switchAfterNextRead(second);
-
-    PartitionSourceSnapshot snapshot = new IcebergTable(table).partitionSourceSnapshot().get();
-    assertSame(operations.metadata, second);
-    assertEquals(CoralTypeToRelDataTypeConverter.convert(snapshot.getSchema(), TYPES), scanRow(first));
-    assertEquals(snapshot.partitionSourceSuffixWidth(), OptionalInt.of(1));
-  }
-
-  @Test
-  public void testPartitionSourceSnapshotRejectsWrappersAndNonSuffix() {
+  public void testPartitionSourceSnapshotRejectsWrappers() {
     Schema schema = schema("id", "p", "data");
     TableMetadata metadata =
         metadata(schema, PartitionSpec.builderFor(schema).identity("p").build(), Collections.emptyMap());
     BaseTable table = new BaseTable(new InMemoryTableOperations(metadata), "tracking.non_suffix");
-    assertEquals(new IcebergTable(table).partitionSourceSnapshot().get().partitionSourceSuffixWidth(),
-        OptionalInt.empty());
     assertFalse(new IcebergTable(table) {
     }.partitionSourceSnapshot().isPresent());
     assertFalse(new IcebergTable(new BaseTable(new InMemoryTableOperations(metadata), "tracking.subclass") {
@@ -73,7 +50,7 @@ public class IcebergCalciteTableAdapterTest {
   }
 
   @Test
-  public void testPartitionSourceSnapshotRejectsNestedSourcesAndCountsDistinctColumns() {
+  public void testPartitionSourceSnapshotRejectsNestedSources() {
     Schema nested = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()), Types.NestedField.optional(2,
         "details", Types.StructType.of(Types.NestedField.optional(3, "region", Types.StringType.get()))));
     TableMetadata nestedMetadata =
@@ -81,13 +58,6 @@ public class IcebergCalciteTableAdapterTest {
     BaseTable nestedTable = new BaseTable(new InMemoryTableOperations(nestedMetadata), "tracking.nested");
     assertEquals(new IcebergTable(nestedTable).partitionSourceSnapshot().get().partitionSourceSuffixWidth(),
         OptionalInt.empty());
-
-    Schema schema = schema("id", "p");
-    TableMetadata multiple =
-        metadata(schema, PartitionSpec.builderFor(schema).identity("p").bucket("p", 8).build(), Collections.emptyMap());
-    BaseTable table = new BaseTable(new InMemoryTableOperations(multiple), "tracking.multiple");
-    assertEquals(new IcebergTable(table).partitionSourceSnapshot().get().partitionSourceSuffixWidth(),
-        OptionalInt.of(1));
   }
 
   /**

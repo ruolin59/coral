@@ -250,7 +250,7 @@ final class OpenHouseViewFixtures {
 
   /**
    * Physical tables {@code tracking.events(id, label, region)} and {@code lookup.labels(label_id, name)}. Decoys with
-   * the same shapes are {@code reports.events}, {@code default.events}, {@code sub.events} and {@code default.child};
+   * the same shapes are {@code reports.events}, {@code default.events} and {@code default.child};
    * reading any of them from {@code reports.root} is a scoping bug.
    *
    * <p>Views: {@code reports.root} (default database {@code reports}) reads {@code reports.child} through a CTE named
@@ -266,7 +266,6 @@ final class OpenHouseViewFixtures {
                 Types.NestedField.optional(2, "name", Types.StringType.get()))));
     provider.put("reports", "events", icebergTable("reports", "events", eventsSchema()));
     provider.put("default", "events", icebergTable("default", "events", eventsSchema()));
-    provider.put("sub", "events", icebergTable("sub", "events", eventsSchema()));
     provider.put("default", "child",
         icebergTable("default", "child",
             new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),

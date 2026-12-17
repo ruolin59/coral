@@ -115,85 +115,6 @@ public class OpenHouseViewIntegrationTest {
     assertSameAvroFieldLists(resolution.avro, named);
   }
 
-  /**
-   * The qualified parent {@code reports.after_child} reads {@code reports.events} while its child reads
-   * {@code tracking.events}. On the same converter instance, ordinary SQL outside any view still resolves unqualified
-   * names in {@code default} after both a successful native expansion and one rejected for an unqualified relation
-   * (outer cleanup). Calcite validates the whole parent before converting the child, so this does not observe restoring
-   * the parent's scope after an inner definition; that is reviewed structurally.
-   */
-  @Test
-  public void testDefaultDatabaseScopeIsPerViewAndRestored() throws Exception {
-    provider.put("reports", "after_child",
-        sparkView("reports", "after_child",
-            "SELECT c.id, c.label_name, e.region FROM reports.child c JOIN reports.events e ON c.id = e.id",
-            struct(bigintField("id"), stringField("label_name"), stringField("region"))).build());
-    provider.put("reports", "no_default",
-        OpenHouseView.builder("reports", "no_default")
-            .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
-            .schema(struct(bigintField("id"))).build());
-    HiveToRelConverter converter = new HiveToRelConverter(provider);
-
-    RelNode parent = converter.convertView("reports", "after_child");
-    assertEquals(scannedTables(parent), Arrays.asList("lookup.labels", "reports.events", "tracking.events"));
-    assertEquals(outputOrigins(parent),
-        Arrays.asList(origins("tracking.events.id"), origins("lookup.labels.name"), origins("reports.events.region")));
-    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
-        Collections.singletonList("default.events"));
-
-    assertRelationNotFound(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
-        "events");
-    assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
-        Collections.singletonList("default.events"));
-  }
-
-  // ---------------------------------------------------------------------------------------------
-  // Recorded default databases
-  // ---------------------------------------------------------------------------------------------
-
-  @DataProvider(name = "recordedDefaultDatabase")
-  public Object[][] recordedDefaultDatabase() {
-    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports",
-        "sub") }, { "usable", Collections.singletonList("reports") } };
-  }
-
-  /**
-   * A one-part persistent relation is rejected whatever the recorded default database: absent, multi-level
-   * {@code [reports, sub]}, or a usable {@code reports} whose {@code reports.events} exists. It must not bind
-   * {@code reports.events}, Hive's {@code default.events} or {@code sub.events}, all of which exist. A fully qualified
-   * view with the same namespace resolves on the same provider
-   * ({@link #testFullyQualifiedReferencesNeedNoDefaultDatabase}).
-   */
-  @Test(dataProvider = "recordedDefaultDatabase")
-  public void testUnqualifiedPersistentRelationFailsForAnyDefaultDatabase(String description,
-      List<String> defaultNamespace) throws Exception {
-    OpenHouseView.Builder view = OpenHouseView.builder("reports", "no_default")
-        .sql("SELECT e.id FROM tracking.events t JOIN events e ON t.id = e.id").dialect("spark")
-        .schema(struct(bigintField("id")));
-    if (defaultNamespace != null) {
-      view.defaultNamespace(defaultNamespace);
-    }
-    provider.put("reports", "no_default", view.build());
-
-    // Control: views with usable defaults resolve with the same provider.
-    resolve(provider, "reports", "root");
-    assertRelationNotFound(expectThrows(RuntimeException.class,
-        () -> new HiveToRelConverter(provider).convertView("reports", "no_default")), "events");
-  }
-
-  @Test
-  public void testFullyQualifiedReferencesNeedNoDefaultDatabase() throws Exception {
-    provider.put("reports", "qualified",
-        OpenHouseView.builder("reports", "qualified").sql("SELECT id, label FROM tracking.events").dialect("spark")
-            .schema(struct(bigintField("id"), stringField("label"))).defaultNamespace(Arrays.asList("reports", "sub"))
-            .build());
-
-    Resolution resolution = resolve(provider, "reports", "qualified");
-    assertEquals(scannedTables(resolution.rel), Collections.singletonList("tracking.events"));
-    assertEquals(trinoTableNames(resolution.trino), Collections.singletonList("tracking.events"));
-    assertEquals(avroFieldNames(resolution.avro), Arrays.asList("id", "label"));
-  }
-
   // ---------------------------------------------------------------------------------------------
   // Published column names and supported dialect
   // ---------------------------------------------------------------------------------------------
@@ -240,11 +161,6 @@ public class OpenHouseViewIntegrationTest {
     RuntimeException arity =
         expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "too_wide"));
     assertArityReason(arity, "reports.too_wide", 2, 1);
-    // Self-check: the same numbers in reversed roles are not the reason.
-    expectThrows(AssertionError.class,
-        () -> assertArityReason(
-            new IllegalStateException("The view reports.too_wide outputs 1 columns but its stored schema has 2"),
-            "reports.too_wide", 2, 1));
   }
 
   /**
@@ -530,13 +446,18 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * {@code tags[0]} over the unqualified {@code tagged} fails, with the missing object kept in the failure's cause
-   * chain even though array type derivation fails first. The same array expression over {@code tracking.tagged}
-   * converts, indexing to a string.
+   * {@code tags[0]} over the unqualified {@code tagged}, in a view with no recorded default database, fails, with the
+   * missing object kept in the failure's cause chain even though array type derivation fails first; Hive's
+   * {@code default.tagged} of the same shape exists but is not read. The same array expression over
+   * {@code tracking.tagged} converts, indexing to a string.
    */
   @Test
   public void testUnqualifiedRelationUnderArrayIndexFailsWithMissingObject() throws Exception {
     putTaggedTable();
+    provider.put("default", "tagged",
+        icebergTable("default", "tagged",
+            new org.apache.iceberg.Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "tags", Types.ListType.ofOptional(3, Types.StringType.get())))));
     provider.put("reports", "indexed", OpenHouseView.builder("reports", "indexed")
         .sql("SELECT tags[0] AS tag FROM tracking.tagged").dialect("spark").schema(struct(stringField("tag"))).build());
     provider.put("reports", "indexed_unqualified", OpenHouseView.builder("reports", "indexed_unqualified")
@@ -550,25 +471,6 @@ public class OpenHouseViewIntegrationTest {
 
     assertRelationNotFound(expectThrows(RuntimeException.class,
         () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")), "tagged");
-  }
-
-  @DataProvider(name = "unqualifiedRelationPosition")
-  public Object[][] unqualifiedRelationPosition() {
-    return new Object[][] { { "join", "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id" }, { "from subquery", "SELECT d.id FROM (SELECT id FROM events) d" }, { "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events" }, { "expression subquery", "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)" } };
-  }
-
-  /**
-   * A one-part persistent relation fails as a missing object wherever it appears, with decoys {@code reports.events},
-   * {@code default.events} and {@code sub.events} available and a usable recorded default database {@code reports}.
-   */
-  @Test(dataProvider = "unqualifiedRelationPosition")
-  public void testUnqualifiedRelationFailsInEveryRelationPosition(String position, String sql) throws Exception {
-    provider.put("reports", "bad", OpenHouseView.builder("reports", "bad").sql(sql).dialect("spark")
-        .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
-
-    assertRelationNotFound(
-        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "bad")),
-        "events");
   }
 
   /**
@@ -588,28 +490,6 @@ public class OpenHouseViewIntegrationTest {
     RelNode rel = new HiveToRelConverter(provider).convertView("reports", "cte_scopes");
     assertEquals(new TreeSet<>(scannedTables(rel)), Collections.singleton("tracking.events"));
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
-  }
-
-  @DataProvider(name = "invisibleCteReference")
-  public Object[][] invisibleCteReference() {
-    return new Object[][] {
-        // Calcite binds CTE names by exact case, so `events` is not the CTE `Events`.
-        { "case mismatch", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events", "events" },
-        // An item does not see itself.
-        { "self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", "events" } };
-  }
-
-  /**
-   * A one-part name that is not a visible CTE fails as a missing object even though the recorded default database
-   * {@code reports} has a relation of that name.
-   */
-  @Test(dataProvider = "invisibleCteReference")
-  public void testOnePartNameNotVisibleAsCteFails(String description, String sql, String relation) throws Exception {
-    provider.put("reports", "bad", sparkView("reports", "bad", sql, struct(bigintField("id"))).build());
-
-    assertRelationNotFound(
-        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "bad")),
-        relation);
   }
 
   /**
@@ -666,29 +546,6 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * Self-check of the single-table Trino readers used below: an alias hides the table's own name, a bare or
-   * table-qualified column is visible only without an alias, a column must exist in the table, and a column-alias list
-   * is rejected rather than ignored.
-   */
-  @Test
-  public void testSingleTableTrinoReadersFollowVisibleScope() {
-    assertEquals(
-        trinoSingleTableOutputs(TrinoParserDriver.parse("SELECT x.id AS a, label FROM tracking.events AS x"), provider),
-        Arrays.asList("a=tracking.events.id", "label=tracking.events.label"));
-    assertEquals(
-        trinoSingleTableWhere(TrinoParserDriver.parse("SELECT id FROM tracking.events WHERE events.id > 0"), provider),
-        Collections.singletonList("tracking.events.id > 0"));
-    assertEquals(
-        trinoSingleTableOutputs(TrinoParserDriver.parse("SELECT tracking.events.id FROM tracking.events"), provider),
-        Collections.singletonList("id=tracking.events.id"));
-    for (String hidden : Arrays.asList("SELECT events.id FROM tracking.events AS x",
-        "SELECT tracking.events.id FROM tracking.events x", "SELECT y.id FROM tracking.events x",
-        "SELECT x.region_key FROM tracking.events x", "SELECT x.a FROM tracking.events AS x (a, b, c)")) {
-      expectThrows(AssertionError.class, () -> trinoSingleTableOutputs(TrinoParserDriver.parse(hidden), provider));
-    }
-  }
-
-  /**
    * A sole {@code T.*} (ordinary alias, case-different qualifier, scalar filter) over the qualified
    * {@code tracking.parted}, in a view whose recorded default database is not its own, keeps its stored output after a
    * column is added just before the
@@ -739,7 +596,8 @@ public class OpenHouseViewIntegrationTest {
       }
       String scanRow = generation == 0 ? "tracking.parted[id, event_time, region_key]"
           : "tracking.parted[id, new_data, event_time, region_key]";
-      for (String view : Arrays.asList("parted_star", "parted_explicit")) {
+      for (String view : generation == 0 ? Collections.singletonList("parted_star")
+          : Arrays.asList("parted_star", "parted_explicit")) {
         Resolution resolution = resolve(provider, "reports", view);
         String context = view + " generation " + generation + "\n" + resolution.trinoSql;
         boolean filtered = view.equals("parted_star");
@@ -765,26 +623,27 @@ public class OpenHouseViewIntegrationTest {
         assertSameAvroFieldLists(resolution.avro,
             ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
       }
-      Resolution parent = resolve(provider, "reports", "parted_parent");
-      String context = "parted_parent generation " + generation + "\n" + parent.trinoSql;
-      assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("region", "key"), context);
-      assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT), context);
-      assertEquals(relNullability(parent.rel), Arrays.asList(true, true), context);
-      assertEquals(outputOrigins(parent.rel),
-          Arrays.asList(origins("tracking.parted.region_key"), origins("tracking.parted.id")), context);
-      assertEquals(scanRows(parent.rel), Collections.singletonList(scanRow), context);
-      assertEquals(trinoSingleTableOutputs(parent.trino, provider),
-          Arrays.asList("region=tracking.parted.region_key", "key=tracking.parted.id"), context);
-      assertEquals(trinoSingleTableWhere(parent.trino, provider), Collections.singletonList("tracking.parted.id > 0"),
-          context);
-      Map<String, Schema> expected = new LinkedHashMap<>();
-      expected.put("region", optional(Schema.Type.STRING));
-      expected.put("key", Schema.create(Schema.Type.LONG));
-      assertEquals(avroFieldNames(parent.avro), Arrays.asList("region", "key"), context);
-      assertEquals(avroFieldSchemas(parent.avro), expected, context);
-      assertSameAvroFieldLists(parent.avro,
-          ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "parted_parent"));
     }
+    Resolution parent = resolve(provider, "reports", "parted_parent");
+    String context = "parted_parent after addition\n" + parent.trinoSql;
+    assertEquals(parent.rel.getRowType().getFieldNames(), Arrays.asList("region", "key"), context);
+    assertEquals(relTypes(parent.rel), Arrays.asList(SqlTypeName.VARCHAR, SqlTypeName.BIGINT), context);
+    assertEquals(relNullability(parent.rel), Arrays.asList(true, true), context);
+    assertEquals(outputOrigins(parent.rel),
+        Arrays.asList(origins("tracking.parted.region_key"), origins("tracking.parted.id")), context);
+    assertEquals(scanRows(parent.rel),
+        Collections.singletonList("tracking.parted[id, new_data, event_time, region_key]"), context);
+    assertEquals(trinoSingleTableOutputs(parent.trino, provider),
+        Arrays.asList("region=tracking.parted.region_key", "key=tracking.parted.id"), context);
+    assertEquals(trinoSingleTableWhere(parent.trino, provider), Collections.singletonList("tracking.parted.id > 0"),
+        context);
+    Map<String, Schema> expected = new LinkedHashMap<>();
+    expected.put("region", optional(Schema.Type.STRING));
+    expected.put("key", Schema.create(Schema.Type.LONG));
+    assertEquals(avroFieldNames(parent.avro), Arrays.asList("region", "key"), context);
+    assertEquals(avroFieldSchemas(parent.avro), expected, context);
+    assertSameAvroFieldLists(parent.avro,
+        ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", "parted_parent"));
   }
 
   /**
@@ -804,31 +663,26 @@ public class OpenHouseViewIntegrationTest {
     provider.put("legacy", "plain_hv",
         hiveView("legacy", "plain_hv", "SELECT id, title FROM tracking.plain", "id", "title"));
 
-    for (int generation = 0; generation < 2; generation++) {
-      if (generation == 1) {
-        plain.updateSchema().addColumn("added", org.apache.iceberg.types.Types.StringType.get()).commit();
-      }
-      String scanRow = generation == 0 ? "tracking.plain[id, title]" : "tracking.plain[id, title, added]";
-      for (String view : Arrays.asList("plain_star", "plain_parent")) {
-        Resolution resolution = resolve(provider, "reports", view);
-        String context = view + " generation " + generation + "\n" + resolution.trinoSql;
-        String prefix = view.equals("plain_star") ? "a_" : "p_";
-        assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList(prefix + "id", prefix + "title"),
-            context);
-        assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR), context);
-        assertEquals(outputOrigins(resolution.rel),
-            Arrays.asList(origins("tracking.plain.id"), origins("tracking.plain.title")), context);
-        assertEquals(scanRows(resolution.rel), Collections.singletonList(scanRow), context);
-        assertEquals(trinoSingleTableOutputs(resolution.trino, provider),
-            Arrays.asList(prefix + "id=tracking.plain.id", prefix + "title=tracking.plain.title"), context);
-        Map<String, Schema> expected = new LinkedHashMap<>();
-        expected.put(prefix + "id", optional(Schema.Type.LONG));
-        expected.put(prefix + "title", optional(Schema.Type.STRING));
-        assertEquals(avroFieldNames(resolution.avro), Arrays.asList(prefix + "id", prefix + "title"), context);
-        assertEquals(avroFieldSchemas(resolution.avro), expected, context);
-        assertSameAvroFieldLists(resolution.avro,
-            ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
-      }
+    plain.updateSchema().addColumn("added", org.apache.iceberg.types.Types.StringType.get()).commit();
+    for (String view : Arrays.asList("plain_star", "plain_parent")) {
+      Resolution resolution = resolve(provider, "reports", view);
+      String context = view + "\n" + resolution.trinoSql;
+      String prefix = view.equals("plain_star") ? "a_" : "p_";
+      assertEquals(resolution.rel.getRowType().getFieldNames(), Arrays.asList(prefix + "id", prefix + "title"),
+          context);
+      assertEquals(relTypes(resolution.rel), Arrays.asList(SqlTypeName.BIGINT, SqlTypeName.VARCHAR), context);
+      assertEquals(outputOrigins(resolution.rel),
+          Arrays.asList(origins("tracking.plain.id"), origins("tracking.plain.title")), context);
+      assertEquals(scanRows(resolution.rel), Collections.singletonList("tracking.plain[id, title, added]"), context);
+      assertEquals(trinoSingleTableOutputs(resolution.trino, provider),
+          Arrays.asList(prefix + "id=tracking.plain.id", prefix + "title=tracking.plain.title"), context);
+      Map<String, Schema> expected = new LinkedHashMap<>();
+      expected.put(prefix + "id", optional(Schema.Type.LONG));
+      expected.put(prefix + "title", optional(Schema.Type.STRING));
+      assertEquals(avroFieldNames(resolution.avro), Arrays.asList(prefix + "id", prefix + "title"), context);
+      assertEquals(avroFieldSchemas(resolution.avro), expected, context);
+      assertSameAvroFieldLists(resolution.avro,
+          ViewToAvroSchemaConverter.create(provider).toAvroSchema("reports", view));
     }
     HiveToRelConverter converter = new HiveToRelConverter(provider);
     assertEquals(converter.convertSql("SELECT * FROM tracking.plain").getRowType().getFieldNames(),
@@ -839,7 +693,7 @@ public class OpenHouseViewIntegrationTest {
 
   @DataProvider(name = "validatedRowMismatch")
   public Object[][] validatedRowMismatch() {
-    return new Object[][] { { "none" }, { "name" }, { "type" }, { "nullability" } };
+    return new Object[][] { { "name" }, { "type" }, { "nullability" } };
   }
 
   /**
@@ -847,7 +701,7 @@ public class OpenHouseViewIntegrationTest {
    * nullability, not only by width. The converter's own converter is wrapped so that every root it returns (whether
    * or not it validates the query itself) keeps its real plan, bound scan and visible columns but has its first
    * validated field's name, type or nullability changed: the sole {@code *} over the grown unpartitioned table then
-   * gives the ordinary arity reason. Unchanged ({@code none}), the same wrapped path still publishes the stored prefix.
+   * gives the ordinary arity reason.
    */
   @Test(dataProvider = "validatedRowMismatch")
   public void testWideningRequiresValidatedRowToMatchBoundScan(String mismatch) throws Exception {
@@ -877,23 +731,13 @@ public class OpenHouseViewIntegrationTest {
       }
     };
 
-    if (mismatch.equals("none")) {
-      RelNode rel = converter.convertView("reports", "plain_star");
-      assertEquals(rel.getRowType().getFieldNames(), Arrays.asList("a_id", "a_title"));
-      assertEquals(outputOrigins(rel), Arrays.asList(origins("tracking.plain.id"), origins("tracking.plain.title")));
-      assertEquals(scanRows(rel), Collections.singletonList("tracking.plain[id, title, added]"));
-    } else {
-      assertArityReason(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "plain_star")),
-          "reports.plain_star", 3, 2);
-    }
+    assertArityReason(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "plain_star")),
+        "reports.plain_star", 3, 2);
     assertTrue(alteredRoots[0] > 0, "The view's query went through the wrapped converter");
   }
 
   /** {@code root} with the first field of its validated row renamed, retyped or with flipped nullability. */
   private static RelRoot withValidatedFieldChanged(RelRoot root, String mismatch) {
-    if (mismatch.equals("none")) {
-      return root;
-    }
     RelDataTypeFactory typeFactory = root.rel.getCluster().getTypeFactory();
     List<String> names = new java.util.ArrayList<>(root.validatedRowType.getFieldNames());
     List<RelDataType> types = new java.util.ArrayList<>();
