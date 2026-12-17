@@ -174,7 +174,7 @@ public class HiveToRelConverter extends ToRelConverter {
         publishedNames.add(field.getName());
       }
       if (root.fields.size() > publishedNames.size() && directStar != null) {
-        RelNode widened = publishDirectStar(directStar, validated, root, publishedNames);
+        RelNode widened = projectDirectStar(directStar, validated, root, publishedNames);
         if (widened != null) {
           return RelRoot.of(widened, root.kind);
         }
@@ -202,7 +202,7 @@ public class HiveToRelConverter extends ToRelConverter {
    * scan of the validated relation, which the stock visible-column mapping alone does not show (a predicate sub-query
    * adds a second scan). The selected columns keep their current types.
    */
-  private RelNode publishDirectStar(DirectStar directStar, SqlNode validated, RelRoot root,
+  private RelNode projectDirectStar(DirectStar directStar, SqlNode validated, RelRoot root,
       List<String> publishedNames) {
     SqlNode from = validated instanceof SqlSelect ? ((SqlSelect) validated).getFrom() : null;
     SqlIdentifier leaf = DirectStar.leafTable(from);
