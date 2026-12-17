@@ -141,9 +141,8 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
 
-    assertUnqualifiedRelation(
-        expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
-        "reports.no_default", "events");
+    assertRelationNotFound(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
+        "events");
     assertEquals(scannedTables(converter.convertSql("SELECT id FROM events")),
         Collections.singletonList("default.events"));
   }
@@ -178,10 +177,8 @@ public class OpenHouseViewIntegrationTest {
 
     // Control: views with usable defaults resolve with the same provider.
     resolve(provider, "reports", "root");
-    assertUnqualifiedRelation(
-        expectThrows(RuntimeException.class,
-            () -> new HiveToRelConverter(provider).convertView("reports", "no_default")),
-        "reports.no_default", "events");
+    assertRelationNotFound(expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(provider).convertView("reports", "no_default")), "events");
   }
 
   @Test
@@ -360,9 +357,8 @@ public class OpenHouseViewIntegrationTest {
     }
     assertOwnPathsRestored(converter, lookupPaths, ownPaths);
 
-    assertUnqualifiedRelation(
-        expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
-        "reports.no_default", "events");
+    assertRelationNotFound(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "no_default")),
+        "events");
     assertOwnPathsRestored(converter, lookupPaths, ownPaths);
   }
 
@@ -496,18 +492,18 @@ public class OpenHouseViewIntegrationTest {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Strict qualification: one-part names bind only to visible CTEs
+  // One-part names resolve only to visible CTEs
   // ---------------------------------------------------------------------------------------------
 
-  /** The specific strict-qualification failure, as thrown or as a cause of a nested expansion's failure. */
-  private static void assertUnqualifiedRelation(Throwable failure, String view, String relation) {
-    String expected = "OpenHouse view " + view + " references unqualified relation '" + relation + "'; use db.name";
+  /** The missing-object failure for {@code relation}, as thrown or as a cause of a nested expansion's failure. */
+  private static void assertRelationNotFound(Throwable failure, String relation) {
+    String expected = "Object '" + relation + "' not found";
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-      if (cause instanceof UnsupportedOperationException && expected.equals(cause.getMessage())) {
+      if (cause.getMessage() != null && cause.getMessage().contains(expected)) {
         return;
       }
     }
-    fail("Expected UnsupportedOperationException \"" + expected + "\":\n" + chainMessages(failure));
+    fail("Expected a failure containing \"" + expected + "\":\n" + chainMessages(failure));
   }
 
   /** {@code tracking.tagged(id bigint, tags array<string>)}. */
@@ -534,12 +530,12 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * The unqualified relation is reported before the authored SQL is normalized: with no recorded default database,
-   * {@code tags[0]} over the unqualified {@code tagged} gives the strict-qualification error, not a missing-object or
-   * type-derivation failure. The same array expression over {@code tracking.tagged} converts, indexing to a string.
+   * {@code tags[0]} over the unqualified {@code tagged} fails, with the missing object kept in the failure's cause
+   * chain even though array type derivation fails first. The same array expression over {@code tracking.tagged}
+   * converts, indexing to a string.
    */
   @Test
-  public void testUnqualifiedRelationIsRejectedBeforeNormalization() throws Exception {
+  public void testUnqualifiedRelationUnderArrayIndexFailsWithMissingObject() throws Exception {
     putTaggedTable();
     provider.put("reports", "indexed", OpenHouseView.builder("reports", "indexed")
         .sql("SELECT tags[0] AS tag FROM tracking.tagged").dialect("spark").schema(struct(stringField("tag"))).build());
@@ -552,10 +548,27 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(relTypes(indexed.rel), Collections.singletonList(SqlTypeName.VARCHAR));
     assertEquals(trinoTableNames(indexed.trino), Collections.singletonList("tracking.tagged"), indexed.trinoSql);
 
-    assertUnqualifiedRelation(
-        expectThrows(RuntimeException.class,
-            () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")),
-        "reports.indexed_unqualified", "tagged");
+    assertRelationNotFound(expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(provider).convertView("reports", "indexed_unqualified")), "tagged");
+  }
+
+  @DataProvider(name = "unqualifiedRelationPosition")
+  public Object[][] unqualifiedRelationPosition() {
+    return new Object[][] { { "join", "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id" }, { "from subquery", "SELECT d.id FROM (SELECT id FROM events) d" }, { "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events" }, { "expression subquery", "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)" } };
+  }
+
+  /**
+   * A one-part persistent relation fails as a missing object wherever it appears, with decoys {@code reports.events},
+   * {@code default.events} and {@code sub.events} available and a usable recorded default database {@code reports}.
+   */
+  @Test(dataProvider = "unqualifiedRelationPosition")
+  public void testUnqualifiedRelationFailsInEveryRelationPosition(String position, String sql) throws Exception {
+    provider.put("reports", "bad", OpenHouseView.builder("reports", "bad").sql(sql).dialect("spark")
+        .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+
+    assertRelationNotFound(
+        expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "bad")),
+        "events");
   }
 
   /**
@@ -587,22 +600,22 @@ public class OpenHouseViewIntegrationTest {
   }
 
   /**
-   * A one-part name that is not a visible CTE is rejected even though the recorded default database {@code reports}
-   * has a relation of that name; the failure names the view and the bare relation.
+   * A one-part name that is not a visible CTE fails as a missing object even though the recorded default database
+   * {@code reports} has a relation of that name.
    */
   @Test(dataProvider = "invisibleCteReference")
   public void testOnePartNameNotVisibleAsCteFails(String description, String sql, String relation) throws Exception {
     provider.put("reports", "bad", sparkView("reports", "bad", sql, struct(bigintField("id"))).build());
 
-    assertUnqualifiedRelation(
+    assertRelationNotFound(
         expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "bad")),
-        "reports.bad", relation);
+        relation);
   }
 
   /**
    * A CTE item does not see a later item: in the child {@code reports.bad}, reached only through a qualified parent,
-   * the forward reference to {@code child} is rejected although the persistent view {@code reports.child} exists, and
-   * the parent's failure names the offending child and the bare relation.
+   * the forward reference to {@code child} fails as a missing object although the persistent view
+   * {@code reports.child} exists, and the parent's failure carries it.
    */
   @Test
   public void testForwardCteReferenceInNestedViewFails() throws Exception {
@@ -613,9 +626,9 @@ public class OpenHouseViewIntegrationTest {
     provider.put("reports", "over_bad",
         sparkView("reports", "over_bad", "SELECT id FROM reports.bad", struct(bigintField("id"))).build());
 
-    assertUnqualifiedRelation(
+    assertRelationNotFound(
         expectThrows(RuntimeException.class, () -> new HiveToRelConverter(provider).convertView("reports", "over_bad")),
-        "reports.bad", "child");
+        "child");
   }
 
   // ---------------------------------------------------------------------------------------------

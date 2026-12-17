@@ -28,10 +28,10 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * it expands it and keeps nothing.
  *
  * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, two-part ({@code db.name}) persistent
- * relation names, and acyclic view chains. A one-part name is accepted only when it refers to a visible common table
- * expression; any other one-part relation is rejected rather than resolved against
- * {@link #getDefaultDatabase() the recorded default database}, which Coral keeps as metadata but does not use to
- * resolve names.
+ * relation names, and acyclic view chains. A one-part name resolves only to a visible common table expression;
+ * any other one-part relation is not resolved against {@link #getDefaultDatabase() the recorded default database},
+ * which Coral keeps as metadata but does not use to resolve names, and fails with the validator's ordinary
+ * missing-object error.
  * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
  * not yet supported.
  * Results are published by position under stored names; arity must match and computed types are retained.
@@ -116,7 +116,7 @@ public final class OpenHouseView implements CoralTable {
   /**
    * Returns the recorded default namespace when it names exactly one database, otherwise empty (no owner or
    * {@code default} database is substituted). Persistent relations in the SQL must be qualified, so Coral does not
-   * use this to resolve names and it does not make a one-part relation name valid.
+   * use this to resolve names.
    */
   public Optional<String> getDefaultDatabase() {
     if (defaultNamespace != null && defaultNamespace.size() == 1 && !defaultNamespace.get(0).isEmpty()) {

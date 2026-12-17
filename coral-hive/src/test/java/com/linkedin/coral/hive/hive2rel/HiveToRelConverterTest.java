@@ -13,12 +13,9 @@ import java.util.Map;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import org.apache.calcite.config.Lex;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.sql.SqlNode;
-import org.apache.calcite.sql.parser.SqlParseException;
-import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -545,31 +542,6 @@ public class HiveToRelConverterTest {
     Map<String, Map<String, List<String>>> localMetaStore =
         ImmutableMap.of("default", ImmutableMap.of("table_localstore", ImmutableList.of("name|string")));
     new HiveToRelConverter(localMetaStore).convertView("default", "table_localstore");
-  }
-
-  /**
-   * Hive's grammar has no WITH inside a subquery, so OpenHouse strict qualification over a nested WITH is checked on a
-   * Calcite parse tree: an outer CTE is visible inside the nested WITH and the inner CTE inside its own body, but the
-   * inner name does not leak to the parent's expression subquery.
-   */
-  @Test
-  public void testOpenHouseQualificationScopesNestedWith() throws SqlParseException {
-    String nested = "WITH src AS (SELECT id FROM tracking.events) "
-        + "SELECT d.id FROM (WITH inner_cte AS (SELECT id FROM src) SELECT id FROM inner_cte) d";
-    HiveToRelConverter.requireQualifiedOpenHouseRelations("reports.nested", parseCalcite(nested));
-
-    SqlNode leaked = parseCalcite(nested + " WHERE d.id IN (SELECT id FROM inner_cte)");
-    try {
-      HiveToRelConverter.requireQualifiedOpenHouseRelations("reports.nested", leaked);
-      fail("The inner CTE name must not be visible to the parent's expression subquery");
-    } catch (UnsupportedOperationException e) {
-      assertEquals(e.getMessage(),
-          "OpenHouse view reports.nested references unqualified relation 'inner_cte'; use db.name");
-    }
-  }
-
-  private static SqlNode parseCalcite(String sql) throws SqlParseException {
-    return SqlParser.create(sql, SqlParser.configBuilder().setLex(Lex.JAVA).build()).parseQuery();
   }
 
   @Test
