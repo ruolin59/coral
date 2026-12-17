@@ -151,10 +151,11 @@ public class HiveToRelConverter extends ToRelConverter {
   /**
    * Expands a Spark-authored native view through the existing parser, validator and converter, under a reader scope
    * with no default database. Every persistent relation in its SQL must be written {@code db.name}: a one-part name
-   * resolves only to a visible common table expression, and otherwise fails with the validator's ordinary
-   * missing-object error rather than resolving against a default database, so the view's recorded default database
-   * plays no part. The visible outputs are published under the view's published names by position: the count must
-   * match, and a rename is added only when the names differ. Computed types are kept.
+   * resolves only to a visible common table expression, and otherwise fails to resolve rather than resolving against
+   * a default database, so the view's recorded default database plays no part. The failure may surface as a later
+   * error, such as a type-derivation error, with the validator's missing-object error only in its cause. The visible
+   * outputs are published under the view's published names by position: the count must match, and a rename is added
+   * only when the names differ. Computed types are kept.
    */
   @Override
   protected RelRoot expandOpenHouseView(OpenHouseView view) {

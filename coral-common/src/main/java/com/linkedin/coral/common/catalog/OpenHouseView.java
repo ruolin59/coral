@@ -30,8 +30,8 @@ import static com.google.common.base.Preconditions.checkNotNull;
  * <p>Supports Spark-authored SQL through Coral's SQL-to-relational pipeline, two-part ({@code db.name}) persistent
  * relation names, and acyclic view chains. A one-part name resolves only to a visible common table expression;
  * any other one-part relation is not resolved against {@link #getDefaultDatabase() the recorded default database},
- * which Coral keeps as metadata but does not use to resolve names, and fails with the validator's ordinary
- * missing-object error.
+ * which Coral keeps as metadata but does not use to resolve names, and fails to resolve (the failure may surface as
+ * a later error, such as a type-derivation error, with the validator's missing-object error only in its cause).
  * Other dialects (including Trino), cyclic definitions, and catalog qualifiers outside the provider's own catalog are
  * not yet supported.
  * Results are published by position under stored names; arity must match and computed types are retained.
