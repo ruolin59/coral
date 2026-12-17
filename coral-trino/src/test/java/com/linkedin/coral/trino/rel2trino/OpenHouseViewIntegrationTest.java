@@ -5,6 +5,7 @@
  */
 package com.linkedin.coral.trino.rel2trino;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -405,7 +406,15 @@ public class OpenHouseViewIntegrationTest {
 
   /** The missing-object failure for {@code relation}, as thrown or as a cause of a nested expansion's failure. */
   private static void assertRelationNotFound(Throwable failure, String relation) {
-    String expected = "Object '" + relation + "' not found";
+    assertFailureCauseContains(failure, "Object '" + relation + "' not found");
+  }
+
+  /** The failure when the catalog has no {@code default} namespace, wherever the validator reports it. */
+  private static void assertNoDefaultNamespace(Throwable failure) {
+    assertFailureCauseContains(failure, "Object 'default' not found within 'hive'");
+  }
+
+  private static void assertFailureCauseContains(Throwable failure, String expected) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause.getMessage() != null && cause.getMessage().contains(expected)) {
         return;
@@ -457,64 +466,72 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(rel.getRowType().getFieldNames(), Collections.singletonList("id"));
   }
 
-  /** The catalog as seen by a deployment with no {@code default} database: nothing is found there. */
+  /** The catalog as seen by a deployment with no {@code default} database: no such namespace and no tables in it. */
   private static CoralCatalog withoutDefaultDatabase(CoralCatalog catalog) {
     return new CoralCatalog() {
       @Override
       public CoralTable getTable(String namespace, String tableName) {
-        return "default".equalsIgnoreCase(namespace) ? null : catalog.getTable(namespace, tableName);
+        return isDefault(namespace) ? null : catalog.getTable(namespace, tableName);
       }
 
       @Override
       public boolean namespaceExists(String namespace) {
-        return catalog.namespaceExists(namespace);
+        return !isDefault(namespace) && catalog.namespaceExists(namespace);
       }
 
       @Override
       public List<String> getAllTables(String namespace) {
-        return catalog.getAllTables(namespace);
+        return isDefault(namespace) ? Collections.<String> emptyList() : catalog.getAllTables(namespace);
       }
 
       @Override
       public List<String> getAllNamespaces() {
-        return catalog.getAllNamespaces();
+        List<String> namespaces = new ArrayList<>(catalog.getAllNamespaces());
+        namespaces.removeIf(this::isDefault);
+        return namespaces;
+      }
+
+      private boolean isDefault(String namespace) {
+        return "default".equalsIgnoreCase(namespace);
       }
     };
   }
 
+  private static Object[] row(String description, String sql, String... defaultPresentTables) {
+    return new Object[] { description, sql, Arrays.asList(defaultPresentTables) };
+  }
+
   @DataProvider(name = "onePartRelation")
   public Object[][] onePartRelation() {
-    return new Object[][] {
-        // Query, the tables read when `default` has the one-part name, and the name reported missing when it does not.
-        { "plain", "SELECT id FROM events", Arrays.asList(
-            "default.events"), "events" }, { "join", "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id", Arrays
-                .asList("default.events",
-                    "tracking.events"), "events" }, { "from subquery", "SELECT d.id FROM (SELECT id FROM events) d", Arrays
-                        .asList(
-                            "default.events"), "events" }, { "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events", Arrays
-                                .asList("default.events",
-                                    "tracking.events"), "events" }, { "expression subquery", "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)", Arrays
-                                        .asList("default.events", "tracking.events"), "events" },
+    // Description, query, and the tables read when `default` has the one-part name.
+    return new Object[][] { row("plain", "SELECT id FROM events", "default.events"), row("join",
+        "SELECT t.id FROM tracking.events t JOIN events e ON t.id = e.id", "default.events",
+        "tracking.events"), row("from subquery", "SELECT d.id FROM (SELECT id FROM events) d", "default.events"), row(
+            "union arm", "SELECT id FROM tracking.events UNION ALL SELECT id FROM events", "default.events",
+            "tracking.events"), row("expression subquery",
+                "SELECT id FROM tracking.events WHERE id IN (SELECT id FROM events)", "default.events",
+                "tracking.events"),
         // CTE names bind by exact case, so `events` is not the CTE `Events`: it is a persistent name.
-        { "case-different CTE name", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events", Arrays
-            .asList("default.events"), "events" },
+        row("case-different CTE name", "WITH Events AS (SELECT id FROM tracking.events) SELECT id FROM events",
+            "default.events"),
         // A CTE item does not see itself, so its `events` is a persistent name.
-        { "self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", Arrays
-            .asList("default.events"), "events" },
+        row("self reference", "WITH events AS (SELECT id FROM events) SELECT id FROM events", "default.events"),
         // A CTE item does not see a later item, so `child` is a persistent name.
-        { "forward reference", "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a", Arrays
-            .asList("default.child"), "child" } };
+        row("forward reference",
+            "WITH a AS (SELECT id FROM child), child AS (SELECT id FROM tracking.events) SELECT id FROM a",
+            "default.child") };
   }
 
   /**
    * A one-part name that is not a visible CTE resolves exactly as it does in ordinary Coral SQL on the same converter:
    * to the {@code default} database's relation of that name when it exists, even though the view records the default
-   * database {@code reports} whose {@code reports.events} also exists, and otherwise it fails as a missing object.
-   * The tables read and the failure are the same for the native view and for the same query as ordinary SQL.
+   * database {@code reports} whose {@code reports.events} also exists. Without a {@code default} namespace it fails,
+   * as the validator's missing {@code default} within {@code hive}. The tables read and the failure are the same for
+   * the native view and for the same query as ordinary SQL.
    */
   @Test(dataProvider = "onePartRelation")
   public void testOnePartRelationResolvesLikeOrdinaryCoralSql(String description, String sql,
-      List<String> defaultPresentTables, String missing) throws Exception {
+      List<String> defaultPresentTables) throws Exception {
     provider.put("reports", "native", OpenHouseView.builder("reports", "native").sql(sql).dialect("spark")
         .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
 
@@ -523,16 +540,34 @@ public class OpenHouseViewIntegrationTest {
     assertEquals(scannedTables(present.convertSql(sql)), defaultPresentTables);
 
     HiveToRelConverter absent = new HiveToRelConverter(withoutDefaultDatabase(provider));
-    assertRelationNotFound(expectThrows(RuntimeException.class, () -> absent.convertView("reports", "native")),
-        missing);
-    assertRelationNotFound(expectThrows(RuntimeException.class, () -> absent.convertSql(sql)), missing);
+    assertNoDefaultNamespace(expectThrows(RuntimeException.class, () -> absent.convertView("reports", "native")));
+    assertNoDefaultNamespace(expectThrows(RuntimeException.class, () -> absent.convertSql(sql)));
+  }
+
+  /**
+   * With a {@code default} namespace that lacks the name, a one-part name fails as a missing object, for the native
+   * view and ordinary SQL alike, even though the recorded default database {@code reports} has that relation.
+   */
+  @Test
+  public void testOnePartRelationMissingFromExistingDefaultDatabaseFails() throws Exception {
+    provider.put("reports", "only_in_reports", icebergTable("reports", "only_in_reports", eventsSchema()));
+    provider.put("reports", "native",
+        OpenHouseView.builder("reports", "native").sql("SELECT id FROM only_in_reports").dialect("spark")
+            .schema(struct(bigintField("id"))).defaultNamespace(Collections.singletonList("reports")).build());
+
+    HiveToRelConverter converter = new HiveToRelConverter(provider);
+    assertRelationNotFound(expectThrows(RuntimeException.class, () -> converter.convertView("reports", "native")),
+        "only_in_reports");
+    assertRelationNotFound(
+        expectThrows(RuntimeException.class, () -> converter.convertSql("SELECT id FROM only_in_reports")),
+        "only_in_reports");
   }
 
   @DataProvider(name = "recordedDefaultDatabase")
   public Object[][] recordedDefaultDatabase() {
-    return new Object[][] { { "absent", null }, { "multi-level", Arrays.asList("reports",
-        "sub") }, { "reports", Collections
-            .singletonList("reports") }, { "tracking", Collections.singletonList("tracking") } };
+    List<String> multiLevel = Arrays.asList("reports", "sub");
+    return new Object[][] { { "absent", null }, { "multi-level", multiLevel }, { "reports", Collections
+        .singletonList("reports") }, { "tracking", Collections.singletonList("tracking") } };
   }
 
   /**
@@ -575,7 +610,7 @@ public class OpenHouseViewIntegrationTest {
    * A nested view's one-part name resolves the same way, in a child reached only through a qualified parent: the
    * forward CTE reference to {@code child} reads {@code default.child} (not the persistent view
    * {@code reports.child}) when {@code default} has it, and otherwise the parent's failure carries the missing
-   * {@code child}.
+   * {@code default} namespace.
    */
   @Test
   public void testNestedViewOnePartNameResolvesInTheDefaultDatabase() throws Exception {
@@ -588,10 +623,8 @@ public class OpenHouseViewIntegrationTest {
 
     assertEquals(scannedTables(new HiveToRelConverter(provider).convertView("reports", "over_bad")),
         Collections.singletonList("default.child"));
-    assertRelationNotFound(
-        expectThrows(RuntimeException.class,
-            () -> new HiveToRelConverter(withoutDefaultDatabase(provider)).convertView("reports", "over_bad")),
-        "child");
+    assertNoDefaultNamespace(expectThrows(RuntimeException.class,
+        () -> new HiveToRelConverter(withoutDefaultDatabase(provider)).convertView("reports", "over_bad")));
   }
 
   /**
